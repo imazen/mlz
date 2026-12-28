@@ -227,6 +227,24 @@ impl SimdDecoder {
         }
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.t
+            .pv
+            .retained_bytes()
+            .saturating_add(self.lits.buf.capacity())
+            .saturating_add(
+                self.lits
+                    .stored
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<LitRun>()),
+            )
+            .saturating_add(self.tok.capacity())
+            .saturating_add(self.ll.capacity())
+            .saturating_add(self.offc.capacity())
+            .saturating_add(self.esc.capacity())
+            .saturating_add(self.raw_pad.capacity())
+    }
+
     fn ensure_chunk_bufs(&mut self, limit: usize) -> CoreResult<()> {
         let cap = limit + PAD;
         let esc_cap = 2 * limit + PAD;

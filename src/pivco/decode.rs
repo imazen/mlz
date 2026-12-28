@@ -91,6 +91,19 @@ impl Decoder {
         2 * (BANK_LEN + 64) + MAX_OPS * core::mem::size_of::<Op>()
     }
 
+    /// Approximate heap bytes currently retained by internal ping-pong scratch banks.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        self.buf0
+            .capacity()
+            .saturating_add(self.buf1.capacity())
+            .saturating_add(
+                self.ops
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<Op>()),
+            )
+    }
+
     fn setup_for(&mut self, n: usize) -> CoreResult<usize> {
         let bank_len = (n + MAX_BLOCK_SIZE + ARENA_SLACK + 64).min(BANK_LEN);
         let need = bank_len + 64;

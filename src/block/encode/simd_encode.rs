@@ -214,6 +214,53 @@ impl Scratch {
             ultra_buf: Vec::new(),
         }))
     }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut total = core::mem::size_of::<Self>()
+            + 3 * CHUNK_OPS
+            + 2 * CHUNK_OPS
+            + (RAW_SIZE + 3)
+            + core::mem::size_of::<[Table; LITS + 1]>()
+            + core::mem::size_of::<[Table; 2]>()
+            + core::mem::size_of::<[u64; 256]>()
+            + 4096;
+        total = total
+            .saturating_add(self.buf.capacity())
+            .saturating_add(
+                self.switches
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<usize>()),
+            )
+            .saturating_add(self.lit_recs.capacity())
+            .saturating_add(self.chunk_recs.capacity())
+            .saturating_add(
+                self.split
+                    .cuts
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                self.split
+                    .dp
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                self.split
+                    .segs
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<[u32; 256]>()),
+            )
+            .saturating_add(self.c.pv.retained_bytes());
+        if self.c.shaper.is_some() {
+            total = total.saturating_add(core::mem::size_of::<pivco::Shaper>());
+        }
+        #[cfg(feature = "encode-ultra")]
+        {
+            total = total.saturating_add(self.ultra_buf.capacity());
+        }
+        total
+    }
 }
 
 /// The block being written to dst, Go's `e.out`, and `limit`, the largest size of the encoded

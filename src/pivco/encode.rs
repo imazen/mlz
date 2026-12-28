@@ -100,6 +100,20 @@ impl Encoder {
         }
     }
 
+    /// Approximate heap bytes currently retained by internal encoder scratch buffers.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        let base = self.slab.capacity();
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            base.saturating_add(self.hscratch.capacity())
+        }
+        #[cfg(not(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            base
+        }
+    }
+
     pub(crate) fn setup(&mut self) -> CoreResult<()> {
         if self.slab.is_empty() {
             let n = RS + TS + STAGE_SLOTS * BS + SCRATCH_ALIGN;

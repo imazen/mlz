@@ -217,6 +217,13 @@ impl SimdOptions {
         Ok(self)
     }
 
+    /// Const-friendly variant of [`Self::with_op_cost`] clamping `step` to `0..=4`.
+    #[inline]
+    pub const fn with_op_cost_clamped(mut self, step: u8) -> Self {
+        self.op_cost = if step > 4 { 4 } else { step };
+        self
+    }
+
     /// Tightens the SIMD block header's `chunk_limit` field (`1024 << k`) to the smallest power
     /// of two covering the largest emitted chunk, reducing decoder scratch on small blocks at
     /// zero extra wire bytes.
@@ -494,6 +501,41 @@ impl BlockEncoder {
     #[inline]
     pub const fn level(&self) -> Level {
         self.level
+    }
+
+    /// Approximate heap bytes currently retained by lazily allocated encoder tables and scratch.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        let mut total = self.out_scratch.capacity();
+        if self.pool.tables.is_some() {
+            total = total.saturating_add(core::mem::size_of::<Tables>());
+            total = total.saturating_add((1 << 13) * 4 + (1 << 15) * 4 + (1 << 13) * 2);
+            #[cfg(feature = "encode-classic")]
+            {
+                total = total.saturating_add((1 << 10) * 2 + (1 << 12) * 2);
+            }
+            #[cfg(feature = "encode-simd")]
+            {
+                total = total.saturating_add((1 << 14) * 2);
+            }
+        }
+        if self.pool.balanced.is_some() {
+            total = total.saturating_add(
+                core::mem::size_of::<BalancedTables>()
+                    + (1 << 17) * 4
+                    + (1 << 14) * 4
+                    + (1 << 16) * 2,
+            );
+        }
+        if self.pool.best.is_some() {
+            total = total
+                .saturating_add(core::mem::size_of::<BestTables>() + (1 << 20) * 8 + (1 << 18) * 8);
+        }
+        #[cfg(feature = "encode-simd")]
+        if let Some(s) = self.simd_scratch.as_deref() {
+            total = total.saturating_add(s.retained_bytes());
+        }
+        total
     }
 
     /// Appends one complete MinLZ v1.1 block (with leading `0x00` indicator) for `src` to `dst`.

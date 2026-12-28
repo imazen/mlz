@@ -212,6 +212,14 @@ impl SimdBlockDecoder {
         header.estimate_decode_memory()
     }
 
+    /// Approximate heap bytes currently retained by internal decoder scratch buffers.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        self.simd.as_deref().map_or(0, |s| {
+            core::mem::size_of::<simd_decode::SimdDecoder>() + s.retained_bytes()
+        })
+    }
+
     fn simd_mut(&mut self) -> Result<&mut simd_decode::SimdDecoder> {
         if self.simd.is_none() {
             self.simd = Some(alloc::boxed::Box::new(simd_decode::SimdDecoder::new()));
@@ -291,6 +299,74 @@ impl SimdBlockDecoder {
             out[..dlen].copy_from_slice(body);
         }
         Ok(out)
+    }
+
+    /// Decodes a Literal or MinLZ v1.1 SIMD block into a caller-reused `Vec<u8>` (replacing its
+    /// contents), pre-validating SIMD headers before resizing `dst`. On error, `dst` is cleared.
+    pub fn decode_reuse_vec(
+        &mut self,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+        pulse: Option<&dyn Pulse>,
+    ) -> Result<()> {
+        let hdr = match parse_block_header(src) {
+            Ok(h) => h,
+            Err(e) => {
+                dst.clear();
+                return Err(at!(e));
+            }
+        };
+        let dlen = hdr.decoded_len();
+        if let Err(e) = self.limits.check_block(src.len(), dlen) {
+            dst.clear();
+            return Err(at!(e));
+        }
+        let body = &src[hdr.body_offset()..];
+        let prescan = match hdr.format() {
+            BlockFormat::Classic => {
+                dst.clear();
+                return Err(at!(Error::UnsupportedBlockFormat(BlockFormat::Classic)));
+            }
+            BlockFormat::Simd => match simd_decode::prescan_simd_block(body, dlen) {
+                Ok(ps) => Some(ps),
+                Err(e) => {
+                    dst.clear();
+                    return Err(at!(e));
+                }
+            },
+            BlockFormat::Literal => None,
+        };
+        if dst.len() < dlen {
+            if dst.try_reserve_exact(dlen - dst.len()).is_err() {
+                dst.clear();
+                return Err(at!(Error::AllocationFailed));
+            }
+            dst.resize(dlen, 0);
+        } else {
+            dst.truncate(dlen);
+        }
+        if let Some(ps) = prescan {
+            let simd = match self.simd_mut() {
+                Ok(s) => s,
+                Err(e) => {
+                    dst.clear();
+                    return Err(e);
+                }
+            };
+            if let Err(e) = simd.decode_prescanned_with(&mut dst[..dlen], body, ps, pulse, |_| {}) {
+                dst.clear();
+                return Err(at!(e));
+            }
+        } else {
+            if let Some(p) = pulse
+                && let Err(r) = p.check()
+            {
+                dst.clear();
+                return Err(at!(Error::Stopped(r)));
+            }
+            dst[..dlen].copy_from_slice(body);
+        }
+        Ok(())
     }
 }
 
@@ -379,6 +455,21 @@ impl BlockDecoder {
     #[inline]
     pub const fn estimate_resources(header: &BlockHeader) -> ResourceEstimate {
         header.estimate_decode_memory()
+    }
+
+    /// Approximate heap bytes currently retained by internal decoder scratch buffers.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        #[cfg(feature = "decode-simd")]
+        {
+            self.simd.as_deref().map_or(0, |s| {
+                core::mem::size_of::<simd_decode::SimdDecoder>() + s.retained_bytes()
+            })
+        }
+        #[cfg(not(feature = "decode-simd"))]
+        {
+            0
+        }
     }
 
     #[cfg(feature = "decode-simd")]

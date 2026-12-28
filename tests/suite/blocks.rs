@@ -267,3 +267,52 @@ fn block_encode_into_and_limit_checks() {
     assert!(matches!(*err.error(), Error::BlockSizeLimitExceeded { .. }));
     assert!(max_encoded_block_len(MAX_BLOCK_SIZE + 1).is_none());
 }
+
+#[test]
+fn best_tables_epoch_matches_fresh_encoder_and_tracks_retained_bytes() {
+    let mut dec = BlockDecoder::new();
+    let mut simd_dec = SimdBlockDecoder::new();
+    assert_eq!(dec.retained_bytes(), 0);
+    assert_eq!(simd_dec.retained_bytes(), 0);
+
+    const OPTS: SimdOptions = SimdOptions::new()
+        .with_shape_tables(true)
+        .with_op_cost_clamped(2)
+        .with_tight_chunk_limit(true);
+
+    for level in [Level::Smallest, Level::SmallestSimd] {
+        let mut reused_enc = BlockEncoder::new(level).with_simd_options(OPTS);
+        assert_eq!(reused_enc.retained_bytes(), 0);
+
+        for i in 0..8u64 {
+            // Include repeated prefix at index 0 so index-0 matching matches fresh zeroed tables.
+            let mut src = Rng::make_structured(40_000 + (i as usize) * 1337, 0xCAFE_0000 ^ i);
+            let pfx = [
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+            ];
+            let mid = src.len() / 2;
+            src[mid..mid + 8].copy_from_slice(&pfx);
+
+            let reused_out = reused_enc.encode_to_vec(&src, None).unwrap();
+            let mut fresh_enc = BlockEncoder::new(level).with_simd_options(OPTS);
+            let fresh_out = fresh_enc.encode_to_vec(&src, None).unwrap();
+            assert_eq!(
+                reused_out, fresh_out,
+                "BestTables epoch diverged from fresh encoder on level={level:?} iter={i}"
+            );
+
+            let mut out = Vec::new();
+            dec.decode_reuse_vec(&reused_out, &mut out, None).unwrap();
+            assert_eq!(out, src);
+            if level == Level::SmallestSimd {
+                simd_dec
+                    .decode_reuse_vec(&reused_out, &mut out, None)
+                    .unwrap();
+                assert_eq!(out, src);
+            }
+        }
+        assert!(reused_enc.retained_bytes() >= (1 << 20) * 8);
+    }
+    assert!(dec.retained_bytes() > 0);
+    assert!(simd_dec.retained_bytes() > 0);
+}
