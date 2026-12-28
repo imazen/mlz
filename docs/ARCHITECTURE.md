@@ -50,7 +50,7 @@ Default features: `default = ["std", "decode", "encode", "stream", "simd"]`.
 | `stream` | `alloc`, `zenhash` | Framed `.mz` streams (CRC-32C, chunk-interleaved XXH3-64, EOF, `0x40` Index, `StreamReadSeeker`, padding, user chunks, `std::thread::scope` concurrency) |
 | `simd` | `archmage` | Safe SIMD kernels (AVX2 V3, NEON, WASM128); disable for scalar + zero proc-macros |
 | `avx512` | `simd`, `archmage/avx512` | Opt-in AVX-512 V4x (`F/BW/VL/VBMI/VBMI2/VPOPCNTDQ`) + AVX-512 histogram |
-| `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`zsplit_f32`/`bf16`, `bss2/4/8`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`) |
+| `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`bss2/4/8`, `zsplit_f32/bf16/f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`) |
 | `ext-rans-flat` | `alloc` | Ultra-small 4-stream order-0 byte rANS (`FlatRans16`) |
 | `ext-rans-simd` | `alloc` | 16-lane interleaved SIMD rANS (order-0, 1D multi-context, core primitives) |
 | `ext-rans` | `ext-rans-flat`, `ext-rans-simd` | Imazen rANS umbrella |
@@ -102,8 +102,8 @@ src/
 │   └── mod.rs, crc32c.rs, index.rs, io.rs, concurrent.rs
 └── ext/                        # [ext-*]
     ├── mod.rs, envelope.rs
-    ├── transforms/
-    └── rans/
+    ├── transforms/{mod.rs, simd.rs, simd_x86.rs, simd_neon.rs, simd_wasm.rs}
+    └── rans/{mod.rs, flat.rs, simd.rs}
 ```
 
 ---

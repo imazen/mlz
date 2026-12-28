@@ -5,10 +5,12 @@
 > **Specification status:** This crate implements **MinLZ specification v1.1** (verified for 2-way wire and seek parity against `minio/minlz` `v1.3.3`). Future specification versions — including MinLZ v1.2 dictionaries — are planned once finalized; as of December 2026, the dictionary specification remains unreleased upstream and is still under active revision.
 
 - **Pure safe-Rust** with runtime-dispatched AVX2, opt-in AVX-512, NEON, and WASM128 kernels.
+- **Standalone 16-stream SIMD PivCo-Huffman (`mlz::pivco`):** first-class order-0 entropy coder (`Table`, `Encoder`, `Decoder`, `Shaper`) usable independently of LZ77 for columnar data, float exponents, and custom containers — `no_std`, zero steady-state allocations, with opt-in AVX-512 histogram & decode.
+- **Standard-wire decode-speed tuning (`SimdOptions`):** `op_cost`, `shape_tables`, `small_chunks`, `tight_chunk_limit`, `delta_literals`, and `literals_only` let you trade a fraction of a percent of size for significantly faster decode while emitting 100% standard MinLZ v1.1 wire blocks.
 - **Compression-bomb & DoS hardened:** mandatory output caps, optional expansion-ratio limits, zero-allocation structural pre-validation before allocating output or scratch, fallible allocations everywhere, and bounded skippable/empty-stream budgets.
 - **Granular Cargo features & tiny WASM footprint:** `core`-only zero-`alloc` `ClassicDecoder` compiles to ~4.1 KiB (`wasm-opt -Oz`, ~1.7 KiB Brotli); separate concrete decoders (`ClassicDecoder`, `SimdBlockDecoder`, `pivco::Decoder`) let LTO tree-shake unused paths even under workspace feature unification.
 - **Cooperative cancellation:** `enough::Stop` on the `core`-only layer and `how_far::Pulse` on the `alloc` layer.
-- **Strictly separated extensions (off by default):** reversible 1D byte/numeric transforms (`ext-transforms`), 4-stream flat rANS (`ext-rans-flat`), 16-lane interleaved SIMD rANS (`ext-rans-simd`), and self-describing `MLZX` envelopes (`ext-envelope`).
+- **Strictly separated extensions (off by default):** 4-ISA SIMD reversible 1D byte/numeric transforms (`ext-transforms`, `core`-only), 4-stream flat rANS (`ext-rans-flat`), 16-lane interleaved SIMD rANS (`ext-rans-simd`), and self-describing `MLZX` envelopes (`ext-envelope`).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full Cargo feature matrix, wire layout, and measured WASM32 codegen sizes.
 
@@ -35,16 +37,62 @@ let out = dec.decode_to_vec(&wire, None)?;
 assert_eq!(out, data);
 ```
 
-### Framed `.mz` streams with checksums and seek index
+### Standalone PivCo-Huffman (`mlz::pivco`)
+
+Use the 16-stream SIMD Huffman backend directly without LZ77 (`default-features = false, features = ["encode-pivco", "decode-pivco", "simd"]`), optionally reshaping code lengths with `pivco::Shaper` for faster decoding:
+
+```rust
+use mlz::pivco;
+
+let mut hist = [0u64; 256];
+for &b in data {
+    hist[usize::from(b)] += 1;
+}
+let mut lens = [0u8; 256];
+pivco::build_lengths(&hist, &mut lens);
+
+// Optional: reshape lengths to trade <= 1.5% size for >= 10% faster PivCo decode.
+let mut shaper = pivco::Shaper::try_new()?;
+shaper.shape(&hist, &mut lens);
+
+let table = pivco::Table::from_lengths(&lens)?;
+let wire = pivco::Encoder::new().encode_to_vec(data, &table, None)?;
+
+let mut dst = vec![0u8; data.len()];
+pivco::Decoder::new().decode_into(&wire, &mut dst, &table, None)?;
+assert_eq!(dst, data);
+```
+
+### Decode-speed tuning (`SimdOptions`, 100% standard v1.1 wire)
+
+Every `SimdOptions` combination emits standard MinLZ v1.1 SIMD blocks readable by any conforming decoder:
+
+```rust
+// Fast-decode archive preset (~0.1–0.3% larger than SmallestSimd, substantially faster decode)
+let fast_dec = mlz::SimdOptions::new()
+    .with_op_cost(2)?
+    .with_shape_tables(true)
+    .with_small_chunks(true)
+    .with_tight_chunk_limit(true);
+
+let mut enc = mlz::BlockEncoder::new(mlz::Level::SmallestSimd).with_simd_options(fast_dec);
+let wire = enc.encode_to_vec(data, None)?;
+```
+
+Other standard-wire knobs: `.with_delta_literals(true)` for numeric/gradient data (`SuperFastSimd`/`FastestSimd`/`BalancedSimd`) and `.with_literals_only(true)` for pure PivCo-Huffman SIMD blocks with zero LZ77 ops.
+
+### Framed `.mz` streams with checksums, seeking, and concurrency
 
 ```rust
 let cfg = mlz::StreamConfig::new()
     .with_level(mlz::Level::FastestSimd)
     .with_block_size(1 << 20)
-    .with_index(true);
+    .with_index(true)
+    .with_concurrency(4);
 
 let stream = mlz::StreamEncoder::new(cfg).encode_to_vec(data, None)?;
-let restored = mlz::decompress_stream(&stream, 64 << 20)?;
+let mut dec = mlz::StreamDecoder::new();
+let restored = dec.decode_to_vec_concurrent(&stream, 4, None)?;
 assert_eq!(restored, data);
 
 let index = mlz::StreamIndex::parse_from_stream_tail(&stream)?;
