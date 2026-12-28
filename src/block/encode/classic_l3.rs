@@ -43,18 +43,18 @@ const S_TABLE_BITS: u32 = 18;
 const MAX_SKIP: usize = 64;
 
 #[inline(always)]
-fn get_cur(x: u64) -> usize {
-    (x & 0xffff_ffff) as usize
+fn get_cur(x: u64, base: u32) -> usize {
+    (x as u32).saturating_sub(base) as usize
 }
 
 #[inline(always)]
-fn get_prev(x: u64) -> usize {
-    (x >> 32) as usize
+fn get_prev(x: u64, base: u32) -> usize {
+    ((x >> 32) as u32).saturating_sub(base) as usize
 }
 
 #[inline(always)]
-fn pack_entry(new_cur: usize, prev_entry: u64) -> u64 {
-    (new_cur as u64) | (prev_entry << 32)
+fn pack_entry(new_cur: usize, prev_entry: u64, base: u32) -> u64 {
+    ((new_cur as u32).wrapping_add(base) as u64) | (prev_entry << 32)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -80,12 +80,13 @@ where
     if src.len() < MIN_NON_LITERAL_BLOCK_SIZE {
         return Ok(0);
     }
-    best_tables.clear();
+    let epoch = best_tables.prepare(src.len());
     inner::<F, CANCEL>(
         dst,
         src,
         &mut best_tables.l_table,
         &mut best_tables.s_table,
+        epoch,
         check,
     )
 }
@@ -96,6 +97,7 @@ fn inner<F, const CANCEL: bool>(
     src: &[u8],
     l_table: &mut [u64; 1 << L_TABLE_BITS],
     s_table: &mut [u64; 1 << S_TABLE_BITS],
+    epoch: u32,
     check: &mut F,
 ) -> Result<usize, Error>
 where
@@ -137,7 +139,7 @@ where
                     best,
                     match_at(
                         src,
-                        get_cur(cand_l_entry),
+                        get_cur(cand_l_entry, epoch),
                         s,
                         cv as u32,
                         &best,
@@ -149,7 +151,7 @@ where
                     best,
                     match_at(
                         src,
-                        get_prev(cand_l_entry),
+                        get_prev(cand_l_entry, epoch),
                         s,
                         cv as u32,
                         &best,
@@ -161,7 +163,7 @@ where
                     best,
                     match_at(
                         src,
-                        get_cur(cand_s_entry),
+                        get_cur(cand_s_entry, epoch),
                         s,
                         cv as u32,
                         &best,
@@ -173,7 +175,7 @@ where
                     best,
                     match_at(
                         src,
-                        get_prev(cand_s_entry),
+                        get_prev(cand_s_entry, epoch),
                         s,
                         cv as u32,
                         &best,
@@ -216,7 +218,7 @@ where
                         best,
                         match_at(
                             src,
-                            get_cur(next_short),
+                            get_cur(next_short, epoch),
                             s_fwd1,
                             cv1 as u32,
                             &best,
@@ -228,7 +230,7 @@ where
                         best,
                         match_at(
                             src,
-                            get_prev(next_short),
+                            get_prev(next_short, epoch),
                             s_fwd1,
                             cv1 as u32,
                             &best,
@@ -240,7 +242,7 @@ where
                         best,
                         match_at(
                             src,
-                            get_cur(next_long),
+                            get_cur(next_long, epoch),
                             s_fwd1,
                             cv1 as u32,
                             &best,
@@ -252,7 +254,7 @@ where
                         best,
                         match_at(
                             src,
-                            get_prev(next_long),
+                            get_prev(next_long, epoch),
                             s_fwd1,
                             cv1 as u32,
                             &best,
@@ -286,7 +288,7 @@ where
                             best,
                             match_at(
                                 src,
-                                get_cur(next_short2),
+                                get_cur(next_short2, epoch),
                                 s_fwd2,
                                 cv2 as u32,
                                 &best,
@@ -298,7 +300,7 @@ where
                             best,
                             match_at(
                                 src,
-                                get_prev(next_short2),
+                                get_prev(next_short2, epoch),
                                 s_fwd2,
                                 cv2 as u32,
                                 &best,
@@ -310,7 +312,7 @@ where
                             best,
                             match_at(
                                 src,
-                                get_cur(next_long2),
+                                get_cur(next_long2, epoch),
                                 s_fwd2,
                                 cv2 as u32,
                                 &best,
@@ -322,7 +324,7 @@ where
                             best,
                             match_at(
                                 src,
-                                get_prev(next_long2),
+                                get_prev(next_long2, epoch),
                                 s_fwd2,
                                 cv2 as u32,
                                 &best,
@@ -344,7 +346,7 @@ where
                         let cv_at = load64_exact(src, s_at);
                         let h_l = hash8(cv_at, L_TABLE_BITS) as usize;
                         let next = l_table[h_l];
-                        if let Some(check_at) = get_cur(next).checked_sub(back_l)
+                        if let Some(check_at) = get_cur(next, epoch).checked_sub(back_l)
                             && check_at > 0
                         {
                             best = best_of(
@@ -360,7 +362,7 @@ where
                                 ),
                             );
                         }
-                        if let Some(check_at) = get_prev(next).checked_sub(back_l)
+                        if let Some(check_at) = get_prev(next, epoch).checked_sub(back_l)
                             && check_at > 0
                         {
                             best = best_of(
@@ -378,7 +380,7 @@ where
                         }
                         let h_s = hash4(cv_at, S_TABLE_BITS) as usize;
                         let next_s_tbl = s_table[h_s];
-                        if let Some(check_at) = get_cur(next_s_tbl).checked_sub(back_l)
+                        if let Some(check_at) = get_cur(next_s_tbl, epoch).checked_sub(back_l)
                             && check_at > 0
                         {
                             best = best_of(
@@ -394,7 +396,7 @@ where
                                 ),
                             );
                         }
-                        if let Some(check_at) = get_prev(next_s_tbl).checked_sub(back_l)
+                        if let Some(check_at) = get_prev(next_s_tbl, epoch).checked_sub(back_l)
                             && check_at > 0
                         {
                             best = best_of(
@@ -414,8 +416,8 @@ where
                 }
             }
 
-            l_table[hash_l] = pack_entry(s, cand_l_entry);
-            s_table[hash_s] = pack_entry(s, cand_s_entry);
+            l_table[hash_l] = pack_entry(s, cand_l_entry, epoch);
+            s_table[hash_s] = pack_entry(s, cand_s_entry, epoch);
 
             if best.length > 0 {
                 break;
@@ -538,8 +540,8 @@ where
             let cv0 = load64_exact(src, i);
             let long0 = hash8(cv0, L_TABLE_BITS) as usize;
             let short0 = hash4(cv0, S_TABLE_BITS) as usize;
-            l_table[long0] = pack_entry(i, l_table[long0]);
-            s_table[short0] = pack_entry(i, s_table[short0]);
+            l_table[long0] = pack_entry(i, l_table[long0], epoch);
+            s_table[short0] = pack_entry(i, s_table[short0], epoch);
             i += 1;
         }
         cv = load64_exact(src, s);

@@ -461,13 +461,15 @@ impl BlockDecoder {
     /// Decodes a MinLZ v1.1 block into a fallibly allocated `Vec<u8>`.
     ///
     /// Enforces [`Limits`] and performs zero-allocation SIMD structural pre-validation before
-    /// allocating output memory.
+    /// allocating output memory (without re-scanning during decode).
     pub fn decode_to_vec(&mut self, src: &[u8], pulse: Option<&dyn Pulse>) -> Result<Vec<u8>> {
         let hdr = parse_block_header(src).map_err(|e| at!(e))?;
         let dlen = hdr.decoded_len();
         self.limits
             .check_block(src.len(), dlen)
             .map_err(|e| at!(e))?;
+        #[cfg(feature = "decode-simd")]
+        let mut prescan: Option<(usize, usize, usize)> = None;
         match hdr.format() {
             BlockFormat::Literal => {}
             BlockFormat::Classic => {
@@ -478,7 +480,8 @@ impl BlockDecoder {
                 #[cfg(feature = "decode-simd")]
                 {
                     let body = &src[hdr.body_offset()..];
-                    simd_decode::prescan_simd_block(body, dlen).map_err(|e| at!(e))?;
+                    prescan =
+                        Some(simd_decode::prescan_simd_block(body, dlen).map_err(|e| at!(e))?);
                 }
                 #[cfg(not(feature = "decode-simd"))]
                 return Err(at!(Error::UnsupportedBlockFormat(BlockFormat::Simd)));
@@ -486,6 +489,14 @@ impl BlockDecoder {
         }
         let mut out = bytemuck::allocation::try_zeroed_vec::<u8>(dlen)
             .map_err(|_| at!(Error::AllocationFailed))?;
+        #[cfg(feature = "decode-simd")]
+        if let Some(ps) = prescan {
+            let body = &src[hdr.body_offset()..];
+            self.simd_mut()
+                .decode_prescanned_with(&mut out[..dlen], body, ps, pulse, |_| {})
+                .map_err(|e| at!(e))?;
+            return Ok(out);
+        }
         self.decode_body_into(hdr, src, &mut out, pulse)?;
         Ok(out)
     }
@@ -511,12 +522,17 @@ impl BlockDecoder {
             return Err(at!(e));
         }
         #[cfg(feature = "decode-simd")]
-        if hdr.format() == BlockFormat::Simd
-            && let Err(e) = simd_decode::prescan_simd_block(&src[hdr.body_offset()..], dlen)
-        {
-            dst.clear();
-            return Err(at!(e));
-        }
+        let prescan = if hdr.format() == BlockFormat::Simd {
+            match simd_decode::prescan_simd_block(&src[hdr.body_offset()..], dlen) {
+                Ok(ps) => Some(ps),
+                Err(e) => {
+                    dst.clear();
+                    return Err(at!(e));
+                }
+            }
+        } else {
+            None
+        };
         if dst.len() < dlen {
             if dst.try_reserve_exact(dlen - dst.len()).is_err() {
                 dst.clear();
@@ -525,6 +541,18 @@ impl BlockDecoder {
             dst.resize(dlen, 0);
         } else {
             dst.truncate(dlen);
+        }
+        #[cfg(feature = "decode-simd")]
+        if let Some(ps) = prescan {
+            let body = &src[hdr.body_offset()..];
+            if let Err(e) =
+                self.simd_mut()
+                    .decode_prescanned_with(&mut dst[..dlen], body, ps, pulse, |_| {})
+            {
+                dst.clear();
+                return Err(at!(e));
+            }
+            return Ok(());
         }
         if let Err(e) = self.decode_body_into(hdr, src, &mut dst[..dlen], pulse) {
             dst.clear();

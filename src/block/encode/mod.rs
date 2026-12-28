@@ -335,9 +335,14 @@ impl BalancedTables {
 }
 
 /// Reusable 2-slot hash tables for `Level::Smallest` (3) and `Level::SmallestSimd` (7), allocated lazily.
+///
+/// Uses a monotonic `u32` epoch offset (`next_base`) so stale entries from prior blocks decode
+/// to `0` via `saturating_sub(base)` with zero per-block `memset`, clearing the 10 MiB tables
+/// only once per ~4 GiB of cumulative input while preserving bit-exact Go `v1.3.3` output.
 pub(crate) struct BestTables {
     pub(crate) l_table: Box<[u64; 1 << 20]>,
     pub(crate) s_table: Box<[u64; 1 << 18]>,
+    next_base: u32,
 }
 
 impl BestTables {
@@ -345,13 +350,23 @@ impl BestTables {
         Ok(Box::new(Self {
             l_table: alloc_zeroed_array()?,
             s_table: alloc_zeroed_array()?,
+            next_base: 1,
         }))
     }
 
+    /// Returns the `base` epoch offset for a block of length `src_len`, resetting the tables
+    /// only when the `u32` epoch would overflow (~every 4 GiB of input).
     #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.l_table.fill(0);
-        self.s_table.fill(0);
+    pub(crate) fn prepare(&mut self, src_len: usize) -> u32 {
+        let stride = (src_len as u32).saturating_add(1);
+        if self.next_base.checked_add(stride).is_none() {
+            self.l_table.fill(0);
+            self.s_table.fill(0);
+            self.next_base = 1;
+        }
+        let base = self.next_base;
+        self.next_base = base + stride;
+        base
     }
 }
 
@@ -554,24 +569,51 @@ impl BlockEncoder {
             dst[2..2 + src.len()].copy_from_slice(src);
             return Ok(2 + src.len());
         }
-        // Tight caller buffer: reuse `self.out_scratch` (0 steady-state allocations!).
-        let mut tmp = core::mem::take(&mut self.out_scratch);
-        tmp.clear();
-        let res = self.encode_block_dispatch(&mut tmp, src, true, pulse);
-        if let Err(e) = res {
-            self.out_scratch = tmp;
-            return Err(at!(e));
+        // Tight caller buffer: reuse `self.out_scratch` at high-water len (0 steady-state allocs or memsets!).
+        let need = max + ENCODE_SLACK;
+        let mut work = core::mem::take(&mut self.out_scratch);
+        if work.len() < need {
+            if work.try_reserve_exact(need - work.len()).is_err() {
+                self.out_scratch = work;
+                return Err(at!(Error::AllocationFailed));
+            }
+            work.resize(need, 0);
         }
-        let written = tmp.len();
-        if written > dst.len() {
-            self.out_scratch = tmp;
-            return Err(at!(Error::InsufficientSpace {
-                needed: written,
-                available: dst.len(),
-            }));
-        }
-        dst[..written].copy_from_slice(&tmp);
-        self.out_scratch = tmp;
+        let res = self.run_level_body(&mut work[..need], src, pulse);
+        let written = match res {
+            Ok(n) if n > 0 => {
+                let total = 1 + n;
+                if total > dst.len() {
+                    self.out_scratch = work;
+                    return Err(at!(Error::InsufficientSpace {
+                        needed: total,
+                        available: dst.len(),
+                    }));
+                }
+                dst[0] = 0;
+                dst[1..total].copy_from_slice(&work[..n]);
+                total
+            }
+            Ok(_) => {
+                let total = 2 + src.len();
+                if total > dst.len() {
+                    self.out_scratch = work;
+                    return Err(at!(Error::InsufficientSpace {
+                        needed: total,
+                        available: dst.len(),
+                    }));
+                }
+                dst[0] = 0;
+                dst[1] = 0;
+                dst[2..total].copy_from_slice(src);
+                total
+            }
+            Err(e) => {
+                self.out_scratch = work;
+                return Err(at!(e));
+            }
+        };
+        self.out_scratch = work;
         Ok(written)
     }
 
@@ -584,7 +626,6 @@ impl BlockEncoder {
         src: &[u8],
         pulse: Option<&dyn Pulse>,
     ) -> CoreResult<usize> {
-        let start = dst.len();
         if src.len() < format::MIN_NON_LITERAL_BLOCK_SIZE {
             return Ok(0);
         }
@@ -592,22 +633,34 @@ impl BlockEncoder {
             len: src.len(),
             max: MAX_BLOCK_SIZE,
         })?;
-        dst.try_reserve(max + ENCODE_SLACK)
-            .map_err(|_| Error::AllocationFailed)?;
-        dst.resize(start + max + ENCODE_SLACK, 0);
-        let n = match self.run_level_body(&mut dst[start..], src, pulse) {
-            Ok(n) => n,
-            Err(e) => {
-                dst.truncate(start);
-                return Err(e);
+        let need = max + ENCODE_SLACK;
+        let mut work = core::mem::take(&mut self.out_scratch);
+        if work.len() < need {
+            if work.try_reserve_exact(need - work.len()).is_err() {
+                self.out_scratch = work;
+                return Err(Error::AllocationFailed);
             }
-        };
-        if n > 0 {
-            dst.truncate(start + n);
-            Ok(n)
-        } else {
-            dst.truncate(start);
-            Ok(0)
+            work.resize(need, 0);
+        }
+        let res = self.run_level_body(&mut work[..need], src, pulse);
+        match res {
+            Ok(n) if n > 0 => {
+                if dst.try_reserve(n).is_err() {
+                    self.out_scratch = work;
+                    return Err(Error::AllocationFailed);
+                }
+                dst.extend_from_slice(&work[..n]);
+                self.out_scratch = work;
+                Ok(n)
+            }
+            Ok(_) => {
+                self.out_scratch = work;
+                Ok(0)
+            }
+            Err(e) => {
+                self.out_scratch = work;
+                Err(e)
+            }
         }
     }
 
@@ -626,39 +679,50 @@ impl BlockEncoder {
             len: src.len(),
             max: MAX_BLOCK_SIZE,
         })?;
-        if dst.is_empty() {
-            dst.try_reserve_exact(max + ENCODE_SLACK)
-                .map_err(|_| Error::AllocationFailed)?;
-        } else {
-            dst.try_reserve(max + ENCODE_SLACK)
-                .map_err(|_| Error::AllocationFailed)?;
-        }
 
-        let start = dst.len();
         if src.len() < format::MIN_NON_LITERAL_BLOCK_SIZE {
+            dst.try_reserve(2 + src.len())
+                .map_err(|_| Error::AllocationFailed)?;
             encode_uncompressed(dst, src);
             return Ok(());
         }
 
-        if with_indicator {
-            dst.push(0);
-        }
-        let body_start = dst.len();
-        dst.resize(body_start + max + ENCODE_SLACK, 0);
-        let n = match self.run_level_body(&mut dst[body_start..], src, pulse) {
-            Ok(n) => n,
-            Err(e) => {
-                dst.truncate(start);
-                return Err(e);
+        let need = max + ENCODE_SLACK;
+        let mut work = core::mem::take(&mut self.out_scratch);
+        if work.len() < need {
+            if work.try_reserve_exact(need - work.len()).is_err() {
+                self.out_scratch = work;
+                return Err(Error::AllocationFailed);
             }
-        };
-        if n > 0 {
-            dst.truncate(body_start + n);
-        } else {
-            dst.truncate(start);
-            encode_uncompressed(dst, src);
+            work.resize(need, 0);
         }
-        Ok(())
+        let res = self.run_level_body(&mut work[..need], src, pulse);
+        match res {
+            Ok(n) if n > 0 => {
+                let extra = usize::from(with_indicator) + n;
+                if dst.try_reserve(extra).is_err() {
+                    self.out_scratch = work;
+                    return Err(Error::AllocationFailed);
+                }
+                if with_indicator {
+                    dst.push(0);
+                }
+                dst.extend_from_slice(&work[..n]);
+                self.out_scratch = work;
+                Ok(())
+            }
+            Ok(_) => {
+                self.out_scratch = work;
+                dst.try_reserve(2 + src.len())
+                    .map_err(|_| Error::AllocationFailed)?;
+                encode_uncompressed(dst, src);
+                Ok(())
+            }
+            Err(e) => {
+                self.out_scratch = work;
+                Err(e)
+            }
+        }
     }
 
     /// Thin `#[inline]` dispatcher calling `#[inline(never)]` per-level runners so fixed-level

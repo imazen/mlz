@@ -32,13 +32,18 @@ const ESCAPE_BITS: isize = 6 * 16;
 const MAX_SKIP: usize = 64;
 
 #[inline(always)]
-fn get_cur(x: u64) -> usize {
-    (x & 0xffff_ffff) as usize
+fn get_cur(x: u64, base: u32) -> usize {
+    (x as u32).saturating_sub(base) as usize
 }
 
 #[inline(always)]
-fn get_prev(x: u64) -> usize {
-    (x >> 32) as usize
+fn get_prev(x: u64, base: u32) -> usize {
+    ((x >> 32) as u32).saturating_sub(base) as usize
+}
+
+#[inline(always)]
+fn pack_entry(pos: usize, prev_entry: u64, base: u32) -> u64 {
+    ((pos as u32).wrapping_add(base) as u64) | (prev_entry << 32)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -184,7 +189,7 @@ impl<'a> Encoder<'a> {
     where
         F: FnMut() -> Result<(), Error>,
     {
-        best_tables.clear();
+        let epoch = best_tables.prepare(src.len());
         let l_table = &mut *best_tables.l_table;
         let s_table = &mut *best_tables.s_table;
 
@@ -238,10 +243,10 @@ impl<'a> Encoder<'a> {
                 let candidate_l = l_table[hash_l];
                 let candidate_s = s_table[hash_s];
 
-                m.match_at(get_cur(candidate_l), s, cv as u32);
-                m.match_at(get_prev(candidate_l), s, cv as u32);
-                m.match_at(get_cur(candidate_s), s, cv as u32);
-                m.match_at(get_prev(candidate_s), s, cv as u32);
+                m.match_at(get_cur(candidate_l, epoch), s, cv as u32);
+                m.match_at(get_prev(candidate_l, epoch), s, cv as u32);
+                m.match_at(get_cur(candidate_s, epoch), s, cv as u32);
+                m.match_at(get_prev(candidate_s, epoch), s, cv as u32);
                 m.match_at_repeat(s - repeat, s, cv as u32);
                 m.match_at_repeat(s - repeat + 1, s + 1, (cv >> 8) as u32);
 
@@ -250,20 +255,20 @@ impl<'a> Encoder<'a> {
                     let mut s_fwd = s + 1;
                     let mut cv_fwd = load64(src, s_fwd);
                     let next_long = l_table[hash8(cv_fwd, L_TABLE_BITS) as usize];
-                    m.match_at(get_cur(next_short), s_fwd, cv_fwd as u32);
-                    m.match_at(get_prev(next_short), s_fwd, cv_fwd as u32);
-                    m.match_at(get_cur(next_long), s_fwd, cv_fwd as u32);
-                    m.match_at(get_prev(next_long), s_fwd, cv_fwd as u32);
+                    m.match_at(get_cur(next_short, epoch), s_fwd, cv_fwd as u32);
+                    m.match_at(get_prev(next_short, epoch), s_fwd, cv_fwd as u32);
+                    m.match_at(get_cur(next_long, epoch), s_fwd, cv_fwd as u32);
+                    m.match_at(get_prev(next_long, epoch), s_fwd, cv_fwd as u32);
 
                     s_fwd += 1;
                     cv_fwd = load64(src, s_fwd);
                     let next_long = l_table[hash8(cv_fwd, L_TABLE_BITS) as usize];
                     m.match_at_repeat(s_fwd - repeat, s_fwd, cv_fwd as u32);
                     let next_short = s_table[hash4(cv_fwd, S_TABLE_BITS) as usize];
-                    m.match_at(get_cur(next_short), s_fwd, cv_fwd as u32);
-                    m.match_at(get_prev(next_short), s_fwd, cv_fwd as u32);
-                    m.match_at(get_cur(next_long), s_fwd, cv_fwd as u32);
-                    m.match_at(get_prev(next_long), s_fwd, cv_fwd as u32);
+                    m.match_at(get_cur(next_short, epoch), s_fwd, cv_fwd as u32);
+                    m.match_at(get_prev(next_short, epoch), s_fwd, cv_fwd as u32);
+                    m.match_at(get_cur(next_long, epoch), s_fwd, cv_fwd as u32);
+                    m.match_at(get_prev(next_long, epoch), s_fwd, cv_fwd as u32);
 
                     const SKIP_BEGINNING: usize = 2;
                     const SKIP_END: usize = 1;
@@ -275,24 +280,28 @@ impl<'a> Encoder<'a> {
                         let at = load64(src, s_at);
 
                         let next = l_table[hash8(at, L_TABLE_BITS) as usize];
-                        if get_cur(next) > back_l {
-                            m.match_at(get_cur(next) - back_l, s_back, cv_b as u32);
+                        let nc = get_cur(next, epoch);
+                        if nc > back_l {
+                            m.match_at(nc - back_l, s_back, cv_b as u32);
                         }
-                        if get_prev(next) > back_l {
-                            m.match_at(get_prev(next) - back_l, s_back, cv_b as u32);
+                        let np = get_prev(next, epoch);
+                        if np > back_l {
+                            m.match_at(np - back_l, s_back, cv_b as u32);
                         }
                         let next = s_table[hash4(at, S_TABLE_BITS) as usize];
-                        if get_cur(next) > back_l {
-                            m.match_at(get_cur(next) - back_l, s_back, cv_b as u32);
+                        let nc = get_cur(next, epoch);
+                        if nc > back_l {
+                            m.match_at(nc - back_l, s_back, cv_b as u32);
                         }
-                        if get_prev(next) > back_l {
-                            m.match_at(get_prev(next) - back_l, s_back, cv_b as u32);
+                        let np = get_prev(next, epoch);
+                        if np > back_l {
+                            m.match_at(np - back_l, s_back, cv_b as u32);
                         }
                     }
                 }
 
-                l_table[hash_l] = s as u64 | (candidate_l << 32);
-                s_table[hash_s] = s as u64 | (candidate_s << 32);
+                l_table[hash_l] = pack_entry(s, candidate_l, epoch);
+                s_table[hash_s] = pack_entry(s, candidate_s, epoch);
 
                 if m.best.length > 0 {
                     break;
@@ -331,8 +340,8 @@ impl<'a> Encoder<'a> {
                 let cv0 = load64(src, i);
                 let long0 = hash8(cv0, L_TABLE_BITS) as usize;
                 let short0 = hash4(cv0, S_TABLE_BITS) as usize;
-                l_table[long0] = i as u64 | (l_table[long0] << 32);
-                s_table[short0] = i as u64 | (s_table[short0] << 32);
+                l_table[long0] = pack_entry(i, l_table[long0], epoch);
+                s_table[short0] = pack_entry(i, s_table[short0], epoch);
             }
             cv = load64(src, s);
         }
