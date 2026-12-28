@@ -1,0 +1,24 @@
+mlz — Pure safe-Rust MinLZ v1.1/v1.2 codec and composable extensions
+Copyright 2026 Imazen
+
+Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
+
+Portions of the MinLZ block codec and PivCo-Huffman implementation are pure
+safe-Rust (`#![forbid(unsafe_code)]`) translations derived from MinIO's
+`minlz-rs` (https://github.com/minio/minlz-rs), Copyright 2026 MinIO Inc.,
+licensed under the Apache License, Version 2.0.
+
+The PivCo-Huffman block format originates with Marcin Zukowski's
+`pivco-huffman` implementation, licensed under the Apache License, Version 2.0.
+
+The opt-in AVX-512 byte histogram in `src/pivco/simd_x86_enc_avx512.rs` is
+derived from `minlz-rs`'s port of Harold Aptroot's AVX-512 histogram
+(https://gitlab.com/-/snippets/3745720), Copyright (c) 2026 Harold Aptroot,
+licensed under the MIT License. The complete license text is in
+`LICENSE-histogram`.
+
+Imazen modifications: rewritten with `#![forbid(unsafe_code)]`, adapted to
+`no_std` (both `core`-only and `alloc`), integrated with `archmage` SIMD
+dispatch, hardened with pre-allocation bounds and DoS limits, granularly
+feature-gated, and extended with optional stream framing and 1D byte/numeric
+extensions.

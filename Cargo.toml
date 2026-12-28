@@ -1,0 +1,123 @@
+[package]
+name = "mlz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Pure safe-Rust MinLZ v1.1/v1.2 compression and decompression with granular feature gates and composable extensions"
+license = "Apache-2.0"
+repository = "https://github.com/imazen/mlz"
+documentation = "https://docs.rs/mlz"
+categories = ["compression", "no-std"]
+keywords = ["minlz", "compression", "decompression", "lz77", "simd"]
+publish = false
+exclude = [
+    "/docs/",
+    "/apidoc/",
+    "/assets/",
+    "/benchmarks/",
+    "/benches/",
+    "/tools/",
+    "/tests/",
+    "/examples/",
+    "/fuzz/",
+    "/.github/",
+    "/.gitignore",
+    "/.workongoing",
+    "/.zenbench/",
+    "/.claude/",
+    "/.agents/",
+    "/codecov.yml",
+    "/justfile",
+    "/Cross.toml",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/perf.data",
+    "/perf.data.old",
+    "/flamegraph.svg",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["std", "decode", "encode", "stream", "simd"]
+
+## Standard library integration: runtime x86_64 CPU detection with `simd`,
+## `std::io::{Read, Write}` stream adapters with `stream`, and `std::error::Error`.
+std = ["alloc", "whereat/std", "archmage?/std", "zenhash?/std"]
+
+## Heap allocation, traced errors (`whereat::At<Error>`), and progress/cancellation
+## (`how_far::Pulse`). Disable for strict `core`-only (`no_alloc`) builds using
+## `ClassicDecoder`, `parse_block_header`, and `ext::transforms`.
+alloc = ["dep:bytemuck", "dep:whereat", "dep:how-far"]
+
+## Decode Classic MinLZ LZ77 blocks (plus Literal blocks).
+## Works with zero heap allocation even without `alloc` (`core`-only `no_std`).
+decode-classic = []
+
+## Decode standalone PivCo-Huffman PH blocks (1..=65,535 bytes per block). Implies `alloc`.
+decode-pivco = ["alloc"]
+
+## Decode MinLZ v1.1 SIMD blocks (Literal + PivCo streams + SIMD chunk execution). Implies `decode-pivco`.
+decode-simd = ["decode-pivco"]
+
+## Convenience umbrella: all MinLZ v1.1 block decoders (Classic + SIMD + PivCo).
+decode = ["decode-classic", "decode-simd"]
+
+## Encode standalone PivCo-Huffman PH blocks + PivCo Shaper table optimization. Implies `alloc`.
+encode-pivco = ["alloc"]
+
+## Encode Classic MinLZ blocks (`SuperFast` -1, `Fastest` 1). Implies `alloc`.
+encode-classic = ["alloc"]
+
+## Encode MinLZ v1.1 SIMD blocks (`SuperFastSimd`, `FastestSimd`, `SmallestSimd` + tuning knobs).
+encode-simd = ["encode-pivco"]
+
+## Encode `UltraSimd` (Level 9, binary-tree + forward DP optimal parser).
+encode-ultra = ["encode-simd"]
+
+## Convenience umbrella: all MinLZ v1.1 + PivCo encoders.
+encode = ["encode-classic", "encode-simd", "encode-ultra"]
+
+## Wire-exact MinLZ v1.1/v1.2 framed `.mz` stream reader/writer (CRC-32C + XXH3-64 + EOF + Index).
+stream = ["alloc", "dep:zenhash"]
+
+## Safe SIMD kernels via `archmage`: AVX2 (V3), NEON, WASM128.
+## Disable for scalar-only builds with zero proc-macro dependencies.
+simd = ["dep:archmage"]
+
+## Opt-in runtime-dispatched AVX-512 (X64V4x: F/BW/VL/VBMI/VBMI2/VPOPCNTDQ)
+## for PivCo, SIMD chunk execution, transforms, rANS, and XXH3.
+avx512 = ["simd", "archmage/avx512", "zenhash?/avx512"]
+
+## Imazen extension: reversible 1D byte-plane & numeric transforms (`zsplit_f32`, `zsplit_bf16`,
+## `bss2`/`bss4`/`bss8`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`).
+## Works with zero heap allocation even without `alloc` (`core`-only `no_std`).
+ext-transforms = []
+
+## Imazen extension: ultra-small 4-stream order-0 byte rANS (`FlatRans16`).
+ext-rans-flat = ["alloc"]
+
+## Imazen extension: 16-lane interleaved SIMD rANS engine (order-0, 1D multi-context, core primitives).
+ext-rans-simd = ["alloc"]
+
+## Convenience umbrella for Imazen rANS backends.
+ext-rans = ["ext-rans-flat", "ext-rans-simd"]
+
+## Imazen extension: composable `ByteCodec` trait & self-describing `MLZX` extension envelope.
+ext-envelope = ["alloc"]
+
+[dependencies]
+enough = { version = "0.4.5", default-features = false }
+bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc", "min_const_generics"], optional = true }
+whereat = { version = "0.1.5", default-features = false, optional = true }
+how-far = { version = "0.1.0", default-features = false, optional = true }
+archmage = { version = "0.9.33", default-features = false, optional = true }
+zenhash = { version = "0.1.0", default-features = false, features = ["xxh3"], optional = true }
+
+[dev-dependencies]
+archmage = { version = "0.9.33", default-features = false, features = ["testable_dispatch"] }
+allocation-counter = "0.8.1"
+how-far-really = "0.1.0"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
