@@ -245,3 +245,80 @@ pub(super) fn emit_copy_lits3(dst: &mut [u8], lits: &[u8], offset: usize, length
     copy_lit16(&mut dst[n..n + lits.len()], lits);
     n + lits.len()
 }
+
+/// Return the number of header bytes [`emit_literal`] uses for a literal run of length `n`.
+#[inline]
+pub(super) fn emit_literal_size_n(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else if n <= 29 {
+        1
+    } else if n <= 29 + (1 << 8) {
+        2
+    } else if n <= 29 + (1 << 16) {
+        3
+    } else {
+        4
+    }
+}
+
+/// Return the encoded size of an [`emit_repeat`] call.
+#[cfg(feature = "encode-classic")]
+#[inline]
+pub(super) fn emit_repeat_size(length: usize) -> usize {
+    if length == 0 {
+        return 0;
+    }
+    if length <= 29 {
+        return 1;
+    }
+    let length = length - 29;
+    if length <= 256 {
+        return 2;
+    }
+    if length <= 65536 {
+        return 3;
+    }
+    4
+}
+
+/// Return the encoded size of an [`encode_copy2`] call (no literals).
+#[cfg(feature = "encode-classic")]
+#[inline]
+pub(super) fn emit_copy2_size(length: usize) -> usize {
+    let length = length - 4;
+    if length <= 60 {
+        return 3;
+    }
+    let length = length - 60;
+    if length < 256 {
+        return 4;
+    }
+    if length < 65536 {
+        return 5;
+    }
+    6
+}
+
+/// Return the encoded size of an [`emit_copy`] call.
+#[cfg(feature = "encode-classic")]
+#[inline]
+pub(super) fn emit_copy_size(offset: usize, length: usize) -> usize {
+    if offset > 65536 + 63 {
+        if length <= 64 {
+            return 4;
+        }
+        let extra = length - 64;
+        4 + ((usize::BITS - extra.leading_zeros()) as usize).div_ceil(8)
+    } else if offset <= MAX_COPY1_OFFSET {
+        if length <= 18 {
+            2
+        } else if length < 18 + 256 {
+            3
+        } else {
+            2 + emit_repeat_size(length - 18)
+        }
+    } else {
+        emit_copy2_size(length)
+    }
+}

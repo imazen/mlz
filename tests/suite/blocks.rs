@@ -24,13 +24,20 @@ use mlz::{
 fn all_levels() -> Vec<Level> {
     let mut v = vec![
         Level::SuperFast,
+        Level::Uncompressed,
         Level::Fastest,
+        Level::Balanced,
+        Level::Smallest,
         Level::SuperFastSimd,
         Level::FastestSimd,
+        Level::BalancedSimd,
         Level::SmallestSimd,
     ];
     #[cfg(feature = "encode-ultra")]
-    v.push(Level::UltraSimd);
+    {
+        v.push(Level::Ultra);
+        v.push(Level::UltraSimd);
+    }
     v
 }
 
@@ -143,6 +150,7 @@ fn simd_options_and_delta_literals() {
 
     let option_sets = [
         SimdOptions::new(),
+        SimdOptions::new().with_delta_literals(true),
         SimdOptions::new().with_small_chunks(true),
         SimdOptions::new().with_tight_chunk_limit(true),
         SimdOptions::new().with_literals_only(true),
@@ -156,6 +164,7 @@ fn simd_options_and_delta_literals() {
         for &level in &[
             Level::SuperFastSimd,
             Level::FastestSimd,
+            Level::BalancedSimd,
             Level::SmallestSimd,
         ] {
             let mut enc = BlockEncoder::new(level).with_simd_options(opts);
@@ -164,6 +173,14 @@ fn simd_options_and_delta_literals() {
             assert_eq!(got, grad, "opts={opts:?} level={level:?}");
         }
     }
+
+    // All numeric Go v1.3.3 levels (-1..=9) round-trip through Level::from_numeric / numeric.
+    for n in -1..=9 {
+        let lvl = Level::from_numeric(n).unwrap();
+        assert_eq!(lvl.numeric(), n);
+    }
+    assert!(Level::from_numeric(-2).is_none());
+    assert!(Level::from_numeric(10).is_none());
 
     // Invalid op_cost (> 4) is rejected cleanly.
     let err = SimdOptions::new().with_op_cost(5).unwrap_err();

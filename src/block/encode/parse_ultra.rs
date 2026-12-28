@@ -23,8 +23,16 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::Tables;
+use super::EncodePool;
 use super::alloc_array;
+use super::emit::{
+    emit_copy, emit_copy_lits2, emit_copy_lits3, emit_literal, emit_literal_size_n, emit_repeat,
+    encode_copy2,
+};
+use super::format::{
+    COPY2_LIT_MAX_LEN, MAX_COPY1_OFFSET, MAX_COPY2_LITS, MAX_COPY2_OFFSET, MAX_COPY3_LITS,
+    MAX_COPY3_OFFSET, MIN_COPY2_OFFSET, MIN_COPY3_OFFSET, MIN_NON_LITERAL_BLOCK_SIZE,
+};
 use super::load_store::{load32, load64};
 use super::simd_encode::{
     BLOCK_BITS, Coder, Encoder, Knobs, LEVEL_SMALLEST, LEVEL_ULTRA, MAX_LONG, OP_COSTS, Scratch,
@@ -871,6 +879,294 @@ impl UltraParser {
         }
         self.parse::<F, CANCEL>(src, check)
     }
+
+    fn relax_classic(&mut self, cur: usize, mut last_pos: usize, r0: usize) -> usize {
+        let st = self.opt[cur];
+        let (rep, litlen) = (st.rep as usize, st.litlen as usize);
+        let mut prev = 0;
+        for i in 0..self.ms.len() {
+            let Match { off, len } = self.ms[i];
+            let mut start = if off == r0 { self.min_rep } else { 4 };
+            start = start.max(prev + 1);
+            prev = len;
+            for ml in (start..=len).rev() {
+                let price = if off == rep {
+                    st.price as isize + hdr(ml) as isize * BYTE
+                } else {
+                    st.price as isize + classic_copy(off, ml, litlen) as isize * BYTE
+                };
+                let pos = cur + ml;
+                if pos > last_pos || price < self.opt[pos].price as isize {
+                    while last_pos < pos {
+                        last_pos += 1;
+                        self.opt[last_pos] = Opt {
+                            price: MAX_PRICE,
+                            litlen: 1,
+                            ..Opt::default()
+                        };
+                    }
+                    self.opt[pos] = Opt {
+                        price: price as i32,
+                        off: off as u32,
+                        mlen: ml as u32,
+                        litlen: 0,
+                        rep: off as u32,
+                    };
+                }
+            }
+        }
+        last_pos
+    }
+
+    #[inline(never)]
+    fn parse_classic<F, const CANCEL: bool>(
+        &mut self,
+        src: &[u8],
+        check: &mut F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut() -> Result<(), Error>,
+    {
+        let n = src.len();
+        self.seqs.clear();
+        self.min_rep = 3;
+        self.max_off = n.saturating_sub(1).min(MAX_COPY3_OFFSET);
+        self.short = false;
+        self.op_cost = 0;
+        self.hash_bits = hash_bits(n);
+        fallible_zero_vec(&mut self.hash, 1 << self.hash_bits)?;
+        self.bt_mask = (1 << bit_len(self.max_off)) - 1;
+        fallible_ensure_len(&mut self.bt, 2 * (self.bt_mask + 1))?;
+        self.next = 0;
+        self.next3 = 0;
+
+        let ilimit = n.saturating_sub(8);
+        let (mut ip, mut anchor, mut rep) = (1usize, 0usize, 1usize);
+        let mut next_check = 4096usize;
+        while ip < ilimit {
+            if CANCEL && ip >= next_check {
+                check()?;
+                next_check = ip + 4096;
+            }
+            let litlen = ip - anchor;
+            let r0 = rep;
+            if self.get_all(src, ip, n, r0) == 0 {
+                ip += 1;
+                continue;
+            }
+            self.opt[0] = Opt {
+                price: (hdr(litlen) as isize * BYTE) as i32,
+                litlen: litlen as u32,
+                rep: rep as u32,
+                ..Opt::default()
+            };
+            let l = *self.ms.last().unwrap();
+            let (mut last, mut last_pos, mut cur) = (long_opt(l), l.len, 0usize);
+            if l.len <= SUFFICIENT {
+                for pos in 1..=last_pos {
+                    self.opt[pos] = Opt {
+                        price: MAX_PRICE,
+                        litlen: (litlen + pos) as u32,
+                        ..Opt::default()
+                    };
+                }
+                self.relax_classic(0, last_pos, r0);
+                self.opt[last_pos + 1].price = MAX_PRICE;
+                let mut immediate = false;
+                cur = 1;
+                while cur <= last_pos {
+                    let inr = ip + cur;
+                    let prev = self.opt[cur - 1];
+                    let ll = prev.litlen as usize + 1;
+                    let price = prev.price as isize
+                        + BYTE
+                        + (hdr(ll) as isize - hdr(ll - 1) as isize) * BYTE;
+                    if price <= self.opt[cur].price as isize {
+                        self.opt[cur] = Opt {
+                            price: price as i32,
+                            litlen: ll as u32,
+                            ..prev
+                        };
+                    }
+                    if inr >= ilimit {
+                        cur += 1;
+                        continue;
+                    }
+                    if cur == last_pos {
+                        break;
+                    }
+                    let st = self.opt[cur];
+                    let r0 = st.rep as usize;
+                    if self.get_all(src, inr, n, r0) == 0 {
+                        cur += 1;
+                        continue;
+                    }
+                    let l = *self.ms.last().unwrap();
+                    if l.len > SUFFICIENT || cur + l.len >= OPT_NUM || inr + l.len >= n {
+                        (last, last_pos, immediate) = (long_opt(l), cur + l.len, true);
+                        break;
+                    }
+                    last_pos = self.relax_classic(cur, last_pos, r0);
+                    self.opt[last_pos + 1].price = MAX_PRICE;
+                    cur += 1;
+                }
+                if !immediate {
+                    last = self.opt[last_pos];
+                    if last.mlen == 0 {
+                        ip += last_pos;
+                        continue;
+                    }
+                    cur = last_pos - (last.mlen + last.litlen) as usize;
+                }
+            }
+            self.tmp.clear();
+            let (mut s, mut sp) = (last, cur);
+            loop {
+                let nx = self.opt[sp];
+                self.tmp.push(Seq {
+                    ll: nx.litlen,
+                    off: s.off,
+                    ml: s.mlen,
+                });
+                if nx.mlen == 0 {
+                    break;
+                }
+                s = nx;
+                sp -= (nx.litlen + nx.mlen) as usize;
+            }
+            for &q in self.tmp.iter().rev() {
+                self.seqs.push(q);
+                rep = q.off as usize;
+                anchor += (q.ll + q.ml) as usize;
+            }
+            ip = anchor;
+        }
+        Ok(())
+    }
+
+    /// Encodes `src` as a classic MinLZ block at `Level::Ultra` (level 8), returning bytes
+    /// written into `dst` or `0` if incompressible.
+    pub(super) fn encode_classic<F, const CANCEL: bool>(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        check: &mut F,
+    ) -> Result<usize, Error>
+    where
+        F: FnMut() -> Result<(), Error>,
+    {
+        if src.len() < MIN_NON_LITERAL_BLOCK_SIZE {
+            return Ok(0);
+        }
+        self.parse_classic::<F, CANCEL>(src, check)?;
+        emit_classic(dst, src, &self.seqs)
+    }
+}
+
+#[inline(always)]
+fn hdr(n: usize) -> usize {
+    match n {
+        0 => 0,
+        1..=29 => 1,
+        30..=285 => 2,
+        286..=65565 => 3,
+        _ => 4,
+    }
+}
+
+#[inline(always)]
+fn copy2_size(ml: usize) -> usize {
+    match ml {
+        ..=64 => 3,
+        65..=319 => 4,
+        320..=65599 => 5,
+        _ => 6,
+    }
+}
+
+#[inline(always)]
+fn classic_copy(off: usize, ml: usize, litlen: usize) -> usize {
+    let mut best = 1 << 20;
+    if off <= MAX_COPY1_OFFSET {
+        best = match ml {
+            ..=18 => 2,
+            19..=273 => 3,
+            _ => 2 + hdr(ml - 18),
+        };
+    }
+    if (MIN_COPY2_OFFSET..=MAX_COPY2_OFFSET).contains(&off) {
+        let mut s = copy2_size(ml);
+        if (1..=MAX_COPY2_LITS).contains(&litlen) && ml <= COPY2_LIT_MAX_LEN {
+            s -= 1;
+        }
+        best = best.min(s);
+    }
+    if off >= MIN_COPY3_OFFSET {
+        let mut s = copy2_size(ml) + 1;
+        if (1..=MAX_COPY3_LITS).contains(&litlen) {
+            s -= 1;
+        }
+        best = best.min(s);
+    }
+    best
+}
+
+fn emit_classic(dst: &mut [u8], src: &[u8], seqs: &[Seq]) -> Result<usize, Error> {
+    let (mut d, mut anchor, mut rep) = (0usize, 0usize, 1usize);
+    let limit = src.len() as isize - 5;
+    for q in seqs {
+        let lits = &src[anchor..anchor + q.ll as usize];
+        let (off, ml, nl) = (q.off as usize, q.ml as usize, lits.len());
+        if dst.len() - d < nl + 16 {
+            let mut tmp = Vec::new();
+            tmp.try_reserve_exact(nl + 16)
+                .map_err(|_| Error::AllocationFailed)?;
+            tmp.resize(nl + 16, 0);
+            let n = emit_op(&mut tmp, lits, off, ml, rep);
+            if (d + n) as isize > limit {
+                return Ok(0);
+            }
+            dst[d..d + n].copy_from_slice(&tmp[..n]);
+            d += n;
+        } else {
+            d += emit_op(&mut dst[d..], lits, off, ml, rep);
+        }
+        rep = off;
+        anchor += nl + ml;
+        if d as isize > limit {
+            return Ok(0);
+        }
+    }
+    let nl = src.len() - anchor;
+    if (d + nl + emit_literal_size_n(nl)) as isize > limit {
+        return Ok(0);
+    }
+    Ok(d + emit_literal(&mut dst[d..], &src[anchor..]))
+}
+
+#[inline]
+fn emit_op(dst: &mut [u8], lits: &[u8], off: usize, ml: usize, rep: usize) -> usize {
+    let nl = lits.len();
+    if off == rep {
+        let d = emit_literal(dst, lits);
+        return d + emit_repeat(&mut dst[d..], ml);
+    }
+    if (1..=MAX_COPY2_LITS).contains(&nl)
+        && (MIN_COPY2_OFFSET..=MAX_COPY2_OFFSET).contains(&off)
+        && ml <= COPY2_LIT_MAX_LEN
+    {
+        return emit_copy_lits2(dst, lits, off, ml);
+    }
+    if (1..=MAX_COPY3_LITS).contains(&nl) && off >= MIN_COPY3_OFFSET {
+        return emit_copy_lits3(dst, lits, off, ml);
+    }
+    let d = emit_literal(dst, lits);
+    if (MIN_COPY2_OFFSET..=MAX_COPY2_OFFSET).contains(&off)
+        && copy2_size(ml) <= classic_copy(off, ml, 0)
+    {
+        return d + encode_copy2(&mut dst[d..], off, ml);
+    }
+    d + emit_copy(&mut dst[d..], off, ml)
 }
 
 fn stored_streams(cur: &Stats, first: &Stats) -> u8 {
@@ -917,7 +1213,7 @@ fn run_once<F, const CANCEL: bool, const TIGHT: bool>(
     long: bool,
     knobs: Knobs,
     scratch: &mut Scratch,
-    tables: &mut Tables,
+    pool: &mut EncodePool,
     check: &mut F,
 ) -> Result<usize, Error>
 where
@@ -927,7 +1223,7 @@ where
     e.knobs = knobs;
     e.free_tables = true;
     e.ultra_long = long;
-    e.parse::<F, CANCEL>(src, level, tables, check)?;
+    e.parse::<F, CANCEL>(src, level, pool, check)?;
     Ok(e.finish::<TIGHT>())
 }
 
@@ -935,7 +1231,7 @@ fn sample_short<F, const CANCEL: bool>(
     src: &[u8],
     knobs: Knobs,
     scratch: &mut Scratch,
-    tables: &mut Tables,
+    pool: &mut EncodePool,
     check: &mut F,
 ) -> Result<bool, Error>
 where
@@ -957,7 +1253,7 @@ where
                 long,
                 knobs,
                 scratch,
-                tables,
+                pool,
                 check,
             )?;
             *size += if m == 0 { smp.len() } else { m };
@@ -988,19 +1284,19 @@ pub(super) fn encode<F, const CANCEL: bool, const TIGHT: bool>(
     src: &[u8],
     knobs: Knobs,
     scratch: &mut Scratch,
-    tables: &mut Tables,
+    pool: &mut EncodePool,
     check: &mut F,
 ) -> Result<usize, Error>
 where
     F: FnMut() -> Result<(), Error>,
 {
     let long = if src.len() > SAMPLED {
-        !sample_short::<F, CANCEL>(src, knobs, scratch, tables, check)?
+        !sample_short::<F, CANCEL>(src, knobs, scratch, pool, check)?
     } else {
         true
     };
     let mut n =
-        run_once::<F, CANCEL, TIGHT>(dst, src, LEVEL_ULTRA, long, knobs, scratch, tables, check)?;
+        run_once::<F, CANCEL, TIGHT>(dst, src, LEVEL_ULTRA, long, knobs, scratch, pool, check)?;
     if try_fallback(&mut scratch.c, src, n) {
         let mut buf = core::mem::take(&mut scratch.ultra_buf);
         fallible_ensure_bytes(&mut buf, dst.len())?;
@@ -1011,7 +1307,7 @@ where
             false,
             knobs,
             scratch,
-            tables,
+            pool,
             check,
         )?;
         if m > 0 && (n == 0 || m < n) {
@@ -1027,21 +1323,16 @@ impl<'a> Encoder<'a> {
     pub(super) fn encode_block_ultra<F, const CANCEL: bool>(
         &mut self,
         src: &'a [u8],
+        pool: &mut EncodePool,
         check: &mut F,
     ) -> Result<(), Error>
     where
         F: FnMut() -> Result<(), Error>,
     {
-        let mut u = match self.s.ultra_parser.take() {
-            Some(u) => u,
-            None => UltraParser::new()?,
-        };
-        let res = u.parse_simd::<F, CANCEL>(src, !self.ultra_long, self.knobs, check);
-        if res.is_ok() {
-            self.emit_ultra(src, &u.seqs);
-        }
-        self.s.ultra_parser = Some(u);
-        res
+        let u = pool.ultra()?;
+        u.parse_simd::<F, CANCEL>(src, !self.ultra_long, self.knobs, check)?;
+        self.emit_ultra(src, &u.seqs);
+        Ok(())
     }
 
     fn emit_ultra(&mut self, src: &'a [u8], seqs: &[Seq]) {

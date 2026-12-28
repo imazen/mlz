@@ -20,7 +20,6 @@
 //! constant ≤ 32 for `hash4` and ≤ 64 for the rest.
 
 /// 4-byte hash (prime 2654435761).
-#[cfg(feature = "encode-simd")]
 #[inline(always)]
 pub(super) fn hash4(u: u64, h: u32) -> u32 {
     const PRIME4: u32 = 2_654_435_761;
@@ -40,6 +39,13 @@ pub(super) fn hash5(u: u64, h: u32) -> u32 {
 pub(super) fn hash6(u: u64, h: u32) -> u32 {
     const PRIME6: u64 = 227_718_039_650_203;
     (((u << (64 - 48)).wrapping_mul(PRIME6)) >> ((64 - h) & 63)) as u32
+}
+
+/// 7-byte hash (prime 58295818150454627).
+#[inline(always)]
+pub(super) fn hash7(u: u64, h: u32) -> u32 {
+    const PRIME7: u64 = 58_295_818_150_454_627;
+    (((u << (64 - 56)).wrapping_mul(PRIME7)) >> ((64 - h) & 63)) as u32
 }
 
 /// 8-byte hash (prime 0xcf1bbcdcb7a56463).

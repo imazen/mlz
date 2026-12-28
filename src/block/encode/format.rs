@@ -14,37 +14,37 @@
 
 //! Block format constants and varint writing shared by the safe encoders.
 
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const TAG_LITERAL: u8 = 0b00;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const TAG_REPEAT: u8 = 1 << 2;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const TAG_COPY1: u8 = 0b01;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const TAG_COPY2: u8 = 0b10;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const TAG_COPY3: u8 = 0b11 | 0b100;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const TAG_COPY2_FUSED: u8 = 0b11;
 
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const MAX_COPY1_OFFSET: usize = 1024;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const MIN_COPY2_OFFSET: usize = 64;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const MAX_COPY2_OFFSET: usize = MIN_COPY2_OFFSET + 65535;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const MIN_COPY3_OFFSET: usize = 65536;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const MAX_COPY3_OFFSET: usize = (2 << 20) + 65535;
 
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const COPY_LIT_BITS: u32 = 2;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const MAX_COPY2_LITS: usize = 1 << COPY_LIT_BITS;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const MAX_COPY3_LITS: usize = (1 << COPY_LIT_BITS) - 1;
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 pub(crate) const COPY2_LIT_MAX_LEN: usize = 7 + 4;
 pub(crate) const INPUT_MARGIN: usize = 8;
 pub(crate) const MIN_NON_LITERAL_BLOCK_SIZE: usize = 16;

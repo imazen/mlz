@@ -24,12 +24,18 @@ mod classic_l0;
 #[cfg(feature = "encode-classic")]
 mod classic_l1;
 #[cfg(feature = "encode-classic")]
+mod classic_l2;
+#[cfg(feature = "encode-classic")]
+mod classic_l3;
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 mod emit;
 mod format;
 mod hash;
 mod load_store;
 #[cfg(feature = "encode-simd")]
 mod parse_best;
+#[cfg(feature = "encode-simd")]
+mod parse_better;
 #[cfg(feature = "encode-simd")]
 mod parse_block;
 #[cfg(feature = "encode-simd")]
@@ -48,50 +54,72 @@ use crate::error::{CoreResult, Error, MAX_BLOCK_SIZE, Result, max_encoded_block_
 
 /// Compression level selecting Classic vs SIMD block encoding and speed/ratio trade-off.
 ///
-/// All six variants are always nameable regardless of which `encode-*` features are enabled;
-/// selecting a level whose feature is disabled returns [`Error::UnsupportedFeature`] cleanly.
+/// Covers all upstream MinLZ v1.1 / Go `v1.3.3` compression levels (`-1..=9`). All variants are
+/// always nameable regardless of which `encode-*` features are enabled; selecting a level whose
+/// feature is disabled returns [`Error::UnsupportedFeature`] cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Level {
     /// Classic MinLZ block, upstream `LevelSuperFast` (-1). Requires `encode-classic`.
     SuperFast,
+    /// Uncompressed literal block / `0x01` stream chunk, upstream `LevelUncompressed` (0).
+    Uncompressed,
     /// Classic MinLZ block, upstream `LevelFastest` (1). Requires `encode-classic`.
     Fastest,
-    /// SIMD MinLZ v1.1 block, upstream `LevelSuperFastSimd` (4). Requires `encode-simd`.
+    /// Classic MinLZ block, upstream `LevelBalanced` (2). Requires `encode-classic`.
+    Balanced,
+    /// Classic MinLZ block, upstream `LevelSmallest` (3). Requires `encode-classic`.
+    Smallest,
+    /// SIMD MinLZ v1.1 block, upstream `LevelSuperFastSIMD` (4). Requires `encode-simd`.
     SuperFastSimd,
-    /// SIMD MinLZ v1.1 block, upstream `LevelFastestSimd` (5). Requires `encode-simd`.
+    /// SIMD MinLZ v1.1 block, upstream `LevelFastestSIMD` (5). Requires `encode-simd`.
     FastestSimd,
-    /// SIMD MinLZ v1.1 block, upstream `LevelSmallestSimd` (7). Requires `encode-simd`.
+    /// SIMD MinLZ v1.1 block, upstream `LevelBalancedSIMD` (6). Requires `encode-simd`.
+    BalancedSimd,
+    /// SIMD MinLZ v1.1 block, upstream `LevelSmallestSIMD` (7). Requires `encode-simd`.
     SmallestSimd,
-    /// Optimal binary-tree + DP SIMD MinLZ v1.1 block, upstream `LevelUltraSimd` (9).
+    /// Optimal binary-tree + DP Classic MinLZ block, upstream `LevelUltra` (8).
+    /// Requires `encode-ultra`.
+    Ultra,
+    /// Optimal binary-tree + DP SIMD MinLZ v1.1 block, upstream `LevelUltraSIMD` (9).
     /// Requires `encode-ultra`.
     UltraSimd,
 }
 
 impl Level {
-    /// Maps an upstream MinLZ numeric level (`-1`, `1`, `4`, `5`, `7`, `9`) to [`Level`].
+    /// Maps an upstream MinLZ numeric level (`-1..=9`) to [`Level`].
     #[inline]
     pub const fn from_numeric(level: i32) -> Option<Self> {
         match level {
             -1 => Some(Self::SuperFast),
+            0 => Some(Self::Uncompressed),
             1 => Some(Self::Fastest),
+            2 => Some(Self::Balanced),
+            3 => Some(Self::Smallest),
             4 => Some(Self::SuperFastSimd),
             5 => Some(Self::FastestSimd),
+            6 => Some(Self::BalancedSimd),
             7 => Some(Self::SmallestSimd),
+            8 => Some(Self::Ultra),
             9 => Some(Self::UltraSimd),
             _ => None,
         }
     }
 
-    /// Returns the upstream MinLZ numeric level (`-1`, `1`, `4`, `5`, `7`, or `9`).
+    /// Returns the upstream MinLZ numeric level (`-1..=9`).
     #[inline]
     pub const fn numeric(self) -> i32 {
         match self {
             Self::SuperFast => -1,
+            Self::Uncompressed => 0,
             Self::Fastest => 1,
+            Self::Balanced => 2,
+            Self::Smallest => 3,
             Self::SuperFastSimd => 4,
             Self::FastestSimd => 5,
+            Self::BalancedSimd => 6,
             Self::SmallestSimd => 7,
+            Self::Ultra => 8,
             Self::UltraSimd => 9,
         }
     }
@@ -101,7 +129,11 @@ impl Level {
     pub const fn is_simd(self) -> bool {
         matches!(
             self,
-            Self::SuperFastSimd | Self::FastestSimd | Self::SmallestSimd | Self::UltraSimd
+            Self::SuperFastSimd
+                | Self::FastestSimd
+                | Self::BalancedSimd
+                | Self::SmallestSimd
+                | Self::UltraSimd
         )
     }
 }
@@ -120,6 +152,7 @@ pub struct SimdOptions {
     shape_tables: bool,
     small_chunks: bool,
     literals_only: bool,
+    delta_literals: bool,
     op_cost: u8,
     tight_chunk_limit: bool,
 }
@@ -136,9 +169,19 @@ impl SimdOptions {
             shape_tables: false,
             small_chunks: false,
             literals_only: false,
+            delta_literals: false,
             op_cost: 0,
             tight_chunk_limit: false,
         }
+    }
+
+    /// Enables delta-encoded literals (`LevelSIMDDelta` flag) for `SuperFastSimd`,
+    /// `FastestSimd`, and `BalancedSimd`. (`SmallestSimd` and `UltraSimd` choose delta literals
+    /// automatically per chunk.)
+    #[inline]
+    pub const fn with_delta_literals(mut self, enable: bool) -> Self {
+        self.delta_literals = enable;
+        self
     }
 
     /// Reshapes PivCo code lengths (`PIVCO_EFFORT_FASTER_DECOMPRESS`) to trade `<= 1.5%` coded
@@ -274,12 +317,113 @@ pub(crate) fn alloc_array<T: Clone + Default, const N: usize>() -> CoreResult<Bo
         .map_err(|_| Error::AllocationFailed)
 }
 
+/// Reusable hash tables for `Level::Balanced` (2) and `Level::BalancedSimd` (6), allocated lazily.
+pub(crate) struct BalancedTables {
+    pub(crate) u32_17: Box<[u32; 1 << 17]>,
+    pub(crate) u32_14: Box<[u32; 1 << 14]>,
+    pub(crate) u16_16: Box<[u16; 1 << 16]>,
+}
+
+impl BalancedTables {
+    fn new() -> CoreResult<Box<Self>> {
+        Ok(Box::new(Self {
+            u32_17: alloc_zeroed_array()?,
+            u32_14: alloc_zeroed_array()?,
+            u16_16: alloc_zeroed_array()?,
+        }))
+    }
+}
+
+/// Reusable 2-slot hash tables for `Level::Smallest` (3) and `Level::SmallestSimd` (7), allocated lazily.
+pub(crate) struct BestTables {
+    pub(crate) l_table: Box<[u64; 1 << 20]>,
+    pub(crate) s_table: Box<[u64; 1 << 18]>,
+}
+
+impl BestTables {
+    fn new() -> CoreResult<Box<Self>> {
+        Ok(Box::new(Self {
+            l_table: alloc_zeroed_array()?,
+            s_table: alloc_zeroed_array()?,
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.l_table.fill(0);
+        self.s_table.fill(0);
+    }
+}
+
+/// Lazily-allocated encoder scratch tables shared across Classic, SIMD, and Ultra presets.
+pub(crate) struct EncodePool {
+    tables: Option<Box<Tables>>,
+    balanced: Option<Box<BalancedTables>>,
+    best: Option<Box<BestTables>>,
+    #[cfg(feature = "encode-ultra")]
+    ultra: Option<Box<parse_ultra::UltraParser>>,
+}
+
+impl EncodePool {
+    const fn new() -> Self {
+        Self {
+            tables: None,
+            balanced: None,
+            best: None,
+            #[cfg(feature = "encode-ultra")]
+            ultra: None,
+        }
+    }
+
+    pub(crate) fn tables(&mut self) -> CoreResult<&mut Tables> {
+        if self.tables.is_none() {
+            self.tables = Some(Tables::new()?);
+        }
+        Ok(self.tables.as_deref_mut().expect("tables allocated"))
+    }
+
+    pub(crate) fn balanced(&mut self) -> CoreResult<&mut BalancedTables> {
+        if self.balanced.is_none() {
+            self.balanced = Some(BalancedTables::new()?);
+        }
+        Ok(self.balanced.as_deref_mut().expect("balanced allocated"))
+    }
+
+    pub(crate) fn tables_and_balanced(&mut self) -> CoreResult<(&mut Tables, &mut BalancedTables)> {
+        if self.tables.is_none() {
+            self.tables = Some(Tables::new()?);
+        }
+        if self.balanced.is_none() {
+            self.balanced = Some(BalancedTables::new()?);
+        }
+        Ok((
+            self.tables.as_deref_mut().expect("tables allocated"),
+            self.balanced.as_deref_mut().expect("balanced allocated"),
+        ))
+    }
+
+    pub(crate) fn best(&mut self) -> CoreResult<&mut BestTables> {
+        if self.best.is_none() {
+            self.best = Some(BestTables::new()?);
+        }
+        Ok(self.best.as_deref_mut().expect("best allocated"))
+    }
+
+    #[cfg(feature = "encode-ultra")]
+    pub(crate) fn ultra(&mut self) -> CoreResult<&mut parse_ultra::UltraParser> {
+        if self.ultra.is_none() {
+            self.ultra = Some(parse_ultra::UltraParser::new()?);
+        }
+        Ok(self.ultra.as_deref_mut().expect("ultra allocated"))
+    }
+}
+
 /// Reusable MinLZ v1.1 block encoder retaining hash tables and SIMD scratch lazily across calls.
 ///
 /// Construction via [`BlockEncoder::new`] allocates nothing.
 pub struct BlockEncoder {
     level: Level,
-    tables: Option<Box<Tables>>,
+    pool: EncodePool,
     #[cfg(feature = "encode-simd")]
     simd_scratch: Option<Box<simd_encode::Scratch>>,
     #[cfg(feature = "encode-simd")]
@@ -301,7 +445,7 @@ impl BlockEncoder {
     pub const fn new(level: Level) -> Self {
         Self {
             level,
-            tables: None,
+            pool: EncodePool::new(),
             #[cfg(feature = "encode-simd")]
             simd_scratch: None,
             #[cfg(feature = "encode-simd")]
@@ -528,10 +672,11 @@ impl BlockEncoder {
     ) -> CoreResult<usize> {
         let room = dst.len() - ENCODE_SLACK;
         match self.level {
+            Level::Uncompressed => Ok(0),
             Level::SuperFast => {
                 #[cfg(feature = "encode-classic")]
                 {
-                    run_classic_l0(&mut self.tables, &mut dst[..room], src, pulse)
+                    run_classic_l0(&mut self.pool, &mut dst[..room], src, pulse)
                 }
                 #[cfg(not(feature = "encode-classic"))]
                 {
@@ -544,7 +689,7 @@ impl BlockEncoder {
             Level::Fastest => {
                 #[cfg(feature = "encode-classic")]
                 {
-                    run_classic_l1(&mut self.tables, &mut dst[..room], src, pulse)
+                    run_classic_l1(&mut self.pool, &mut dst[..room], src, pulse)
                 }
                 #[cfg(not(feature = "encode-classic"))]
                 {
@@ -554,11 +699,37 @@ impl BlockEncoder {
                     ))
                 }
             }
+            Level::Balanced => {
+                #[cfg(feature = "encode-classic")]
+                {
+                    run_classic_l2(&mut self.pool, &mut dst[..room], src, pulse)
+                }
+                #[cfg(not(feature = "encode-classic"))]
+                {
+                    let _ = (room, src, pulse);
+                    Err(Error::UnsupportedFeature(
+                        "enable `encode-classic` for Level::Balanced",
+                    ))
+                }
+            }
+            Level::Smallest => {
+                #[cfg(feature = "encode-classic")]
+                {
+                    run_classic_l3(&mut self.pool, &mut dst[..room], src, pulse)
+                }
+                #[cfg(not(feature = "encode-classic"))]
+                {
+                    let _ = (room, src, pulse);
+                    Err(Error::UnsupportedFeature(
+                        "enable `encode-classic` for Level::Smallest",
+                    ))
+                }
+            }
             Level::SuperFastSimd => {
                 #[cfg(feature = "encode-simd")]
                 {
                     run_simd_super_fast(
-                        &mut self.tables,
+                        &mut self.pool,
                         &mut self.simd_scratch,
                         self.simd_options,
                         &mut dst[..room],
@@ -578,7 +749,7 @@ impl BlockEncoder {
                 #[cfg(feature = "encode-simd")]
                 {
                     run_simd_fastest(
-                        &mut self.tables,
+                        &mut self.pool,
                         &mut self.simd_scratch,
                         self.simd_options,
                         &mut dst[..room],
@@ -594,11 +765,31 @@ impl BlockEncoder {
                     ))
                 }
             }
+            Level::BalancedSimd => {
+                #[cfg(feature = "encode-simd")]
+                {
+                    run_simd_balanced(
+                        &mut self.pool,
+                        &mut self.simd_scratch,
+                        self.simd_options,
+                        &mut dst[..room],
+                        src,
+                        pulse,
+                    )
+                }
+                #[cfg(not(feature = "encode-simd"))]
+                {
+                    let _ = (room, src, pulse);
+                    Err(Error::UnsupportedFeature(
+                        "enable `encode-simd` for Level::BalancedSimd",
+                    ))
+                }
+            }
             Level::SmallestSimd => {
                 #[cfg(feature = "encode-simd")]
                 {
                     run_simd_smallest(
-                        &mut self.tables,
+                        &mut self.pool,
                         &mut self.simd_scratch,
                         self.simd_options,
                         &mut dst[..room],
@@ -614,11 +805,24 @@ impl BlockEncoder {
                     ))
                 }
             }
+            Level::Ultra => {
+                #[cfg(feature = "encode-ultra")]
+                {
+                    run_classic_ultra(&mut self.pool, &mut dst[..room], src, pulse)
+                }
+                #[cfg(not(feature = "encode-ultra"))]
+                {
+                    let _ = (room, src, pulse);
+                    Err(Error::UnsupportedFeature(
+                        "enable `encode-ultra` for Level::Ultra",
+                    ))
+                }
+            }
             Level::UltraSimd => {
                 #[cfg(feature = "encode-ultra")]
                 {
                     run_simd_ultra(
-                        &mut self.tables,
+                        &mut self.pool,
                         &mut self.simd_scratch,
                         self.simd_options,
                         &mut dst[..room],
@@ -638,13 +842,6 @@ impl BlockEncoder {
     }
 }
 
-fn ensure_tables(slot: &mut Option<Box<Tables>>) -> CoreResult<&mut Tables> {
-    if slot.is_none() {
-        *slot = Some(Tables::new()?);
-    }
-    Ok(slot.as_deref_mut().expect("tables just allocated"))
-}
-
 #[cfg(feature = "encode-simd")]
 fn ensure_simd_scratch(
     slot: &mut Option<Box<simd_encode::Scratch>>,
@@ -658,12 +855,12 @@ fn ensure_simd_scratch(
 #[cfg(feature = "encode-classic")]
 #[inline(never)]
 fn run_classic_l0(
-    tables_slot: &mut Option<Box<Tables>>,
+    pool: &mut EncodePool,
     dst: &mut [u8],
     src: &[u8],
     pulse: Option<&dyn Pulse>,
 ) -> CoreResult<usize> {
-    let tables = ensure_tables(tables_slot)?;
+    let tables = pool.tables()?;
     let room = dst.len();
     let h = format::put_uvarint_at(dst, src.len() as u64);
     let n = match pulse {
@@ -688,12 +885,12 @@ fn run_classic_l0(
 #[cfg(feature = "encode-classic")]
 #[inline(never)]
 fn run_classic_l1(
-    tables_slot: &mut Option<Box<Tables>>,
+    pool: &mut EncodePool,
     dst: &mut [u8],
     src: &[u8],
     pulse: Option<&dyn Pulse>,
 ) -> CoreResult<usize> {
-    let tables = ensure_tables(tables_slot)?;
+    let tables = pool.tables()?;
     let room = dst.len();
     let h = format::put_uvarint_at(dst, src.len() as u64);
     let n = match pulse {
@@ -717,10 +914,81 @@ fn run_classic_l1(
     Ok(if n > 0 && h + n <= room { h + n } else { 0 })
 }
 
+#[cfg(feature = "encode-classic")]
+#[inline(never)]
+fn run_classic_l2(
+    pool: &mut EncodePool,
+    dst: &mut [u8],
+    src: &[u8],
+    pulse: Option<&dyn Pulse>,
+) -> CoreResult<usize> {
+    let room = dst.len();
+    let h = format::put_uvarint_at(dst, src.len() as u64);
+    let n = if src.len() <= 64 << 10 {
+        let (tables, balanced) = pool.tables_and_balanced()?;
+        classic_l2::encode_block_64k(&mut dst[h..], src, balanced, &mut tables.u16_12)
+    } else {
+        let balanced = pool.balanced()?;
+        match pulse {
+            Some(p) => {
+                classic_l2::encode_block_big::<_, true>(&mut dst[h..], src, balanced, &mut || {
+                    p.check().map_err(Error::Stopped)
+                })?
+            }
+            None => {
+                classic_l2::encode_block_big::<_, false>(&mut dst[h..], src, balanced, &mut || {
+                    Ok(())
+                })?
+            }
+        }
+    };
+    Ok(if n > 0 && h + n <= room { h + n } else { 0 })
+}
+
+#[cfg(feature = "encode-classic")]
+#[inline(never)]
+fn run_classic_l3(
+    pool: &mut EncodePool,
+    dst: &mut [u8],
+    src: &[u8],
+    pulse: Option<&dyn Pulse>,
+) -> CoreResult<usize> {
+    let best = pool.best()?;
+    let room = dst.len();
+    let h = format::put_uvarint_at(dst, src.len() as u64);
+    let n = match pulse {
+        Some(p) => classic_l3::encode_block::<_, true>(&mut dst[h..], src, best, &mut || {
+            p.check().map_err(Error::Stopped)
+        })?,
+        None => classic_l3::encode_block::<_, false>(&mut dst[h..], src, best, &mut || Ok(()))?,
+    };
+    Ok(if n > 0 && h + n <= room { h + n } else { 0 })
+}
+
+#[cfg(feature = "encode-ultra")]
+#[inline(never)]
+fn run_classic_ultra(
+    pool: &mut EncodePool,
+    dst: &mut [u8],
+    src: &[u8],
+    pulse: Option<&dyn Pulse>,
+) -> CoreResult<usize> {
+    let ultra = pool.ultra()?;
+    let room = dst.len();
+    let h = format::put_uvarint_at(dst, src.len() as u64);
+    let n = match pulse {
+        Some(p) => ultra.encode_classic::<_, true>(&mut dst[h..], src, &mut || {
+            p.check().map_err(Error::Stopped)
+        })?,
+        None => ultra.encode_classic::<_, false>(&mut dst[h..], src, &mut || Ok(()))?,
+    };
+    Ok(if n > 0 && h + n <= room { h + n } else { 0 })
+}
+
 #[cfg(feature = "encode-simd")]
 #[inline(always)]
 fn run_simd_level(
-    tables_slot: &mut Option<Box<Tables>>,
+    pool: &mut EncodePool,
     scratch_slot: &mut Option<Box<simd_encode::Scratch>>,
     options: SimdOptions,
     level: i32,
@@ -728,10 +996,14 @@ fn run_simd_level(
     src: &[u8],
     pulse: Option<&dyn Pulse>,
 ) -> CoreResult<usize> {
-    let tables = ensure_tables(tables_slot)?;
     let scratch = ensure_simd_scratch(scratch_slot)?;
     let knobs = options.knobs();
     let tight = options.tight_chunk_limit();
+    let level = if options.delta_literals {
+        level | simd_encode::LEVEL_DELTA
+    } else {
+        level
+    };
     match (pulse, tight) {
         (Some(p), false) => simd_encode::encode_block_simd_knobs::<_, true, false>(
             dst,
@@ -739,7 +1011,7 @@ fn run_simd_level(
             level,
             knobs,
             scratch,
-            tables,
+            pool,
             &mut || p.check().map_err(Error::Stopped),
         ),
         (Some(p), true) => simd_encode::encode_block_simd_knobs::<_, true, true>(
@@ -748,7 +1020,7 @@ fn run_simd_level(
             level,
             knobs,
             scratch,
-            tables,
+            pool,
             &mut || p.check().map_err(Error::Stopped),
         ),
         (None, false) => simd_encode::encode_block_simd_knobs::<_, false, false>(
@@ -757,7 +1029,7 @@ fn run_simd_level(
             level,
             knobs,
             scratch,
-            tables,
+            pool,
             &mut || Ok(()),
         ),
         (None, true) => simd_encode::encode_block_simd_knobs::<_, false, true>(
@@ -766,7 +1038,7 @@ fn run_simd_level(
             level,
             knobs,
             scratch,
-            tables,
+            pool,
             &mut || Ok(()),
         ),
     }
@@ -775,7 +1047,7 @@ fn run_simd_level(
 #[cfg(feature = "encode-simd")]
 #[inline(never)]
 fn run_simd_super_fast(
-    tables: &mut Option<Box<Tables>>,
+    pool: &mut EncodePool,
     scratch: &mut Option<Box<simd_encode::Scratch>>,
     options: SimdOptions,
     dst: &mut [u8],
@@ -783,7 +1055,7 @@ fn run_simd_super_fast(
     pulse: Option<&dyn Pulse>,
 ) -> CoreResult<usize> {
     run_simd_level(
-        tables,
+        pool,
         scratch,
         options,
         simd_encode::LEVEL_SUPER_FAST,
@@ -796,7 +1068,7 @@ fn run_simd_super_fast(
 #[cfg(feature = "encode-simd")]
 #[inline(never)]
 fn run_simd_fastest(
-    tables: &mut Option<Box<Tables>>,
+    pool: &mut EncodePool,
     scratch: &mut Option<Box<simd_encode::Scratch>>,
     options: SimdOptions,
     dst: &mut [u8],
@@ -804,7 +1076,7 @@ fn run_simd_fastest(
     pulse: Option<&dyn Pulse>,
 ) -> CoreResult<usize> {
     run_simd_level(
-        tables,
+        pool,
         scratch,
         options,
         simd_encode::LEVEL_FASTEST,
@@ -816,8 +1088,8 @@ fn run_simd_fastest(
 
 #[cfg(feature = "encode-simd")]
 #[inline(never)]
-fn run_simd_smallest(
-    tables: &mut Option<Box<Tables>>,
+fn run_simd_balanced(
+    pool: &mut EncodePool,
     scratch: &mut Option<Box<simd_encode::Scratch>>,
     options: SimdOptions,
     dst: &mut [u8],
@@ -825,7 +1097,28 @@ fn run_simd_smallest(
     pulse: Option<&dyn Pulse>,
 ) -> CoreResult<usize> {
     run_simd_level(
-        tables,
+        pool,
+        scratch,
+        options,
+        simd_encode::LEVEL_BALANCED,
+        dst,
+        src,
+        pulse,
+    )
+}
+
+#[cfg(feature = "encode-simd")]
+#[inline(never)]
+fn run_simd_smallest(
+    pool: &mut EncodePool,
+    scratch: &mut Option<Box<simd_encode::Scratch>>,
+    options: SimdOptions,
+    dst: &mut [u8],
+    src: &[u8],
+    pulse: Option<&dyn Pulse>,
+) -> CoreResult<usize> {
+    run_simd_level(
+        pool,
         scratch,
         options,
         simd_encode::LEVEL_SMALLEST,
@@ -838,7 +1131,7 @@ fn run_simd_smallest(
 #[cfg(feature = "encode-ultra")]
 #[inline(never)]
 fn run_simd_ultra(
-    tables: &mut Option<Box<Tables>>,
+    pool: &mut EncodePool,
     scratch: &mut Option<Box<simd_encode::Scratch>>,
     options: SimdOptions,
     dst: &mut [u8],
@@ -846,7 +1139,7 @@ fn run_simd_ultra(
     pulse: Option<&dyn Pulse>,
 ) -> CoreResult<usize> {
     run_simd_level(
-        tables,
+        pool,
         scratch,
         options,
         simd_encode::LEVEL_ULTRA,

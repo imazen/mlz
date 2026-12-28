@@ -15,9 +15,7 @@
 //! Pure-safe (`#![forbid(unsafe_code)]`, `no_std + alloc`) parser for `Level::SmallestSimd`
 //! (MinLZ Level 7), ported from MinIO `minlz-rs::block::simd::parse_best` (Apache-2.0).
 
-use alloc::boxed::Box;
-
-use super::alloc_array;
+use super::BestTables;
 use super::hash::{hash4, hash8};
 use super::load_store::{input_progress, load8, load32, load64, match_back};
 use super::simd_encode::{BLOCK_BITS, Encoder, OP_COSTS};
@@ -32,28 +30,6 @@ const INPUT_MARGIN: usize = 8 + 2;
 /// Estimated sizes in 1/16 bits.
 const ESCAPE_BITS: isize = 6 * 16;
 const MAX_SKIP: usize = 64;
-
-/// Reusable hash tables for `Level::SmallestSimd`, allocated lazily on first use so faster
-/// presets pay zero allocation overhead.
-pub(crate) struct BestTables {
-    pub(crate) l_table: Box<[u64; 1 << L_TABLE_BITS]>,
-    pub(crate) s_table: Box<[u64; 1 << S_TABLE_BITS]>,
-}
-
-impl BestTables {
-    pub(crate) fn new() -> Result<Box<Self>, Error> {
-        Ok(Box::new(Self {
-            l_table: alloc_array()?,
-            s_table: alloc_array()?,
-        }))
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.l_table.fill(0);
-        self.s_table.fill(0);
-    }
-}
 
 #[inline(always)]
 fn get_cur(x: u64) -> usize {

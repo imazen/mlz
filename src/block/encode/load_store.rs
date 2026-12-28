@@ -55,13 +55,13 @@ pub(crate) fn load64_window<const N: usize>(w: &[u8; N], i: usize) -> u64 {
     u64::from_le_bytes(w[i..i + 8].try_into().unwrap())
 }
 
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 #[inline(always)]
 pub(crate) fn store32(b: &mut [u8], i: usize, v: u32) {
     b[i..i + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-#[cfg(feature = "encode-classic")]
+#[cfg(any(feature = "encode-classic", feature = "encode-ultra"))]
 #[inline(always)]
 pub(crate) fn store64(b: &mut [u8], i: usize, v: u64) {
     b[i..i + 8].copy_from_slice(&v.to_le_bytes());
@@ -134,6 +134,49 @@ pub(crate) fn extend_match(src: &[u8], s: usize, candidate: usize) -> usize {
         i += 8;
     }
     s + i
+}
+
+/// Extends a match from `s` and `candidate` in 8-byte chunks AND compares any trailing `< 8`
+/// bytes up to `src.len()`, returning the end position in the forward (`s`) stream.
+#[inline(always)]
+pub(crate) fn extend_match_full(src: &[u8], s: usize, candidate: usize) -> usize {
+    assert!(candidate < s && s <= src.len());
+    let n = src.len() - s;
+    let forward = &src[s..];
+    let back = &src[candidate..candidate + n];
+    let mut i = 0;
+    while n - i >= 8 {
+        let a = u64::from_le_bytes(forward[i..][..8].try_into().unwrap());
+        let b = u64::from_le_bytes(back[i..][..8].try_into().unwrap());
+        let diff = a ^ b;
+        if diff != 0 {
+            return s + i + (diff.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < n && forward[i] == back[i] {
+        i += 1;
+    }
+    s + i
+}
+
+/// [`extend_match_full`] with cooperative cancellation tracking.
+#[inline(always)]
+pub(crate) fn extend_match_full_checked<const CANCEL: bool, F, E>(
+    src: &[u8],
+    s: usize,
+    candidate: usize,
+    next_check: &mut usize,
+    check: &mut F,
+) -> Result<usize, E>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    let end = extend_match_full(src, s, candidate);
+    if CANCEL {
+        input_progress(end, next_check, check)?;
+    }
+    Ok(end)
 }
 
 /// Counts equal bytes immediately before positions a and b, up to max.

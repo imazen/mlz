@@ -140,9 +140,14 @@ fn zero_alloc_classic_and_warm_steady_state() {
     let mut enc_dst = vec![0u8; max_encoded_block_len(data.len()).unwrap()];
     for level in [
         Level::SuperFast,
+        Level::Uncompressed,
         Level::Fastest,
+        Level::Balanced,
+        Level::Smallest,
         Level::SuperFastSimd,
         Level::FastestSimd,
+        Level::BalancedSimd,
+        Level::SmallestSimd,
     ] {
         let mut enc = BlockEncoder::new(level);
         let _ = enc.encode_into(&data, &mut enc_dst, None).unwrap(); // warmup
@@ -265,10 +270,16 @@ fn cooperative_cancellation_and_spacing() {
     // Pre-cancelled BlockEncoder across all levels
     for level in [
         Level::SuperFast,
+        Level::Uncompressed,
         Level::Fastest,
+        Level::Balanced,
+        Level::Smallest,
         Level::SuperFastSimd,
         Level::FastestSimd,
+        Level::BalancedSimd,
         Level::SmallestSimd,
+        Level::Ultra,
+        Level::UltraSimd,
     ] {
         let mut enc = BlockEncoder::new(level);
         let err = enc.encode_to_vec(&data, Some(&cancelled)).unwrap_err();

@@ -22,10 +22,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::format::{put_uvarint, put_uvarint_at};
-use super::parse_best::BestTables;
-#[cfg(feature = "encode-ultra")]
-use super::parse_ultra::UltraParser;
-use super::{Tables, alloc_array};
+use super::{EncodePool, alloc_array};
 use crate::error::Error as MlzError;
 use crate::pivco;
 use crate::varint::{
@@ -36,6 +33,7 @@ use crate::varint::{
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
 pub(crate) const LEVEL_SUPER_FAST: i32 = 4;
 pub(crate) const LEVEL_FASTEST: i32 = 5;
+pub(crate) const LEVEL_BALANCED: i32 = 6;
 pub(crate) const LEVEL_SMALLEST: i32 = 7;
 pub(crate) const LEVEL_ULTRA: i32 = 9;
 /// Go's `LevelSIMDDelta`, the flag of delta literals.
@@ -182,9 +180,6 @@ pub(crate) struct Scratch {
     chunk_recs: Vec<u8>,
     split: LitSplit,
     pub(super) c: Coder,
-    best_tables: Option<Box<BestTables>>,
-    #[cfg(feature = "encode-ultra")]
-    pub(super) ultra_parser: Option<Box<UltraParser>>,
     #[cfg(feature = "encode-ultra")]
     pub(super) ultra_buf: Vec<u8>,
 }
@@ -215,9 +210,6 @@ impl Scratch {
                 hist: super::alloc_zeroed_array()?,
                 sample: super::alloc_zeroed_array()?,
             },
-            best_tables: None,
-            #[cfg(feature = "encode-ultra")]
-            ultra_parser: None,
             #[cfg(feature = "encode-ultra")]
             ultra_buf: Vec::new(),
         }))
@@ -342,7 +334,7 @@ pub(crate) fn encode_block_simd_knobs<F, const CANCEL: bool, const TIGHT: bool>(
     level: i32,
     knobs: Knobs,
     scratch: &mut Scratch,
-    tables: &mut Tables,
+    pool: &mut EncodePool,
     check: &mut F,
 ) -> Result<usize, crate::error::Error>
 where
@@ -352,16 +344,17 @@ where
     if src.len() <= MIN_SAVING {
         return Ok(0);
     }
+    let base_level = level & !LEVEL_DELTA;
     #[cfg(feature = "encode-ultra")]
-    if level == LEVEL_ULTRA && !knobs.literals_only {
+    if base_level == LEVEL_ULTRA && !knobs.literals_only {
         return super::parse_ultra::encode::<F, CANCEL, TIGHT>(
-            dst, src, knobs, scratch, tables, check,
+            dst, src, knobs, scratch, pool, check,
         );
     }
     let mut e = Encoder::with_scratch(dst, scratch);
     e.knobs = knobs;
-    e.free_tables = level == LEVEL_ULTRA;
-    e.parse::<F, CANCEL>(src, level, tables, check)?;
+    e.free_tables = base_level == LEVEL_ULTRA;
+    e.parse::<F, CANCEL>(src, level, pool, check)?;
     Ok(e.finish::<TIGHT>())
 }
 
@@ -424,7 +417,7 @@ impl<'a> Encoder<'a> {
         &mut self,
         src: &'a [u8],
         level: i32,
-        tables: &mut Tables,
+        pool: &mut EncodePool,
         check: &mut F,
     ) -> Result<(), crate::error::Error>
     where
@@ -437,16 +430,18 @@ impl<'a> Encoder<'a> {
         }
         let delta = if level & LEVEL_DELTA != 0 { -1 } else { 0 };
         let auto_delta = 256;
-        self.split_lits = level == LEVEL_SMALLEST || level == LEVEL_ULTRA;
+        let base_level = level & !LEVEL_DELTA;
+        self.split_lits = base_level == LEVEL_SMALLEST || base_level == LEVEL_ULTRA;
         (self.fast_code, self.lit_save) = (0, 0);
         (self.no_overlap, self.budget) = (self.knobs.no_overlap, false);
-        match level & !LEVEL_DELTA {
+        match base_level {
             LEVEL_SUPER_FAST => {
                 (self.fast_code, self.lit_save) = (1, 4);
                 if delta == 0 {
                     (self.no_overlap, self.budget) = (true, !self.knobs.no_overlap);
                 }
                 self.reset(src, delta, src.len() >> 3);
+                let tables = pool.tables()?;
                 if src.len() <= 64 << 10 {
                     self.encode_fast_block_64k::<F, CANCEL>(src, &mut tables.u16_13, check)?;
                 } else {
@@ -456,29 +451,45 @@ impl<'a> Encoder<'a> {
             LEVEL_FASTEST => {
                 (self.fast_code, self.lit_save) = (4096, 5);
                 self.reset(src, delta, src.len() >> 5);
+                let tables = pool.tables()?;
                 if src.len() <= 64 << 10 {
                     self.encode_block_64k::<F, CANCEL>(src, &mut tables.u16_14, check)?;
                 } else {
                     self.encode_block::<F, CANCEL>(src, &mut tables.u32_15, check)?;
                 }
             }
+            LEVEL_BALANCED => {
+                self.reset(src, delta, src.len() >> 5);
+                if src.len() <= 64 << 10 {
+                    let (tables, balanced) = pool.tables_and_balanced()?;
+                    self.encode_block_better_64k::<F, CANCEL>(
+                        src,
+                        &mut balanced.u16_16,
+                        &mut tables.u16_13,
+                        check,
+                    )?;
+                } else {
+                    let balanced = pool.balanced()?;
+                    self.encode_block_better::<F, CANCEL>(
+                        src,
+                        &mut balanced.u32_17,
+                        &mut balanced.u32_14,
+                        check,
+                    )?;
+                }
+            }
             LEVEL_SMALLEST => {
                 self.reset(src, auto_delta, 0);
-                let mut best = match self.s.best_tables.take() {
-                    Some(b) => b,
-                    None => BestTables::new()?,
-                };
-                let res = self.encode_block_best::<F, CANCEL>(src, &mut best, check);
-                self.s.best_tables = Some(best);
-                res?;
+                let best = pool.best()?;
+                self.encode_block_best::<F, CANCEL>(src, best, check)?;
             }
             #[cfg(feature = "encode-ultra")]
             LEVEL_ULTRA => {
                 self.reset(src, auto_delta, 0);
-                self.encode_block_ultra::<F, CANCEL>(src, check)?;
+                self.encode_block_ultra::<F, CANCEL>(src, pool, check)?;
             }
             _ => unreachable!(
-                "only SuperFastSimd, FastestSimd, SmallestSimd and UltraSimd levels are ported"
+                "only SuperFastSimd, FastestSimd, BalancedSimd, SmallestSimd and UltraSimd are valid"
             ),
         }
         if self.n_tok > 0 {
