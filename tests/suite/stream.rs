@@ -168,6 +168,10 @@ fn stream_checksum_and_protocol_errors() {
             .with_level(Level::FastestSimd)
             .with_block_size(32_768),
         StreamConfig::new()
+            .with_level(Level::FastestSimd)
+            .with_block_size(32_768)
+            .with_simd_options(mlz::SimdOptions::new().with_literals_only(true)),
+        StreamConfig::new()
             .with_uncompressed_only(true)
             .with_block_size(32_768),
     ] {
@@ -176,6 +180,51 @@ fn stream_checksum_and_protocol_errors() {
         wire[14] ^= 0x01;
         let err = decompress_stream(&wire, 1024 * 1024).unwrap_err();
         assert_eq!(*err.error(), Error::ChecksumMismatch, "cfg={cfg:?}");
+
+        // Direct `decode_into` must also reject AND clear the unverified chunk bytes.
+        let mut dst = vec![0xAAu8; data.len()];
+        let err2 = StreamDecoder::new()
+            .decode_into(&wire, &mut dst, None)
+            .unwrap_err();
+        assert_eq!(*err2.error(), Error::ChecksumMismatch, "cfg={cfg:?}");
+        assert!(
+            dst[..32_768].iter().all(|&b| b == 0 || b == 0xAA),
+            "unverified plaintext leaked into dst on checksum mismatch for {cfg:?}"
+        );
+
+        // `StreamReader` must also reject the bad checksum on BOTH buffered (`read_to_end`)
+        // and direct-decode (`read` with buffer >= chunk size) paths without leaking unverified bytes.
+        let mut rdr = StreamReader::new(wire.as_slice());
+        let mut sink = Vec::new();
+        assert_eq!(
+            rdr.read_to_end(&mut sink).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "StreamReader (buffered) failed to reject checksum mismatch for {cfg:?}"
+        );
+
+        let mut rdr_direct = StreamReader::new(wire.as_slice());
+        let mut direct_buf = vec![0xAAu8; data.len()];
+        assert_eq!(
+            rdr_direct.read(&mut direct_buf).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "StreamReader (direct) failed to reject checksum mismatch for {cfg:?}"
+        );
+        assert!(
+            direct_buf[..32_768].iter().all(|&b| b == 0 || b == 0xAA),
+            "StreamReader (direct) leaked unverified plaintext on checksum mismatch for {cfg:?}"
+        );
+
+        // Valid stream round-trips cleanly via StreamReader direct-decode path (`read_exact`).
+        let valid_wire = StreamEncoder::new(cfg).encode_to_vec(&data, None).unwrap();
+        let mut rdr_ok = StreamReader::new(valid_wire.as_slice());
+        let mut restored = vec![0u8; data.len()];
+        rdr_ok.read_exact(&mut restored).unwrap();
+        assert_eq!(
+            restored, data,
+            "StreamReader direct read mismatch for {cfg:?}"
+        );
+        let mut eof = [0u8; 8];
+        assert_eq!(rdr_ok.read(&mut eof).unwrap(), 0);
 
         // With verify_checksums(false), bad checksum still decodes!
         let ok = StreamDecoder::new()

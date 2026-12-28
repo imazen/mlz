@@ -157,7 +157,82 @@ fn zero_alloc_classic_and_warm_steady_state() {
         );
     }
 
-    // 6. ext::transforms perform ZERO heap allocations!
+    // 6. Warm StreamEncoder::encode_into, StreamDecoder::decode_into, and StreamReader::read
+    //    (direct path) perform ZERO steady-state allocations!
+    #[cfg(feature = "stream")]
+    {
+        use mlz::{StreamConfig, StreamDecoder, StreamEncoder};
+        for level in [Level::Fastest, Level::FastestSimd] {
+            let cfg = StreamConfig::new()
+                .with_level(level)
+                .with_block_size(32_768);
+            let mut senc = StreamEncoder::new(cfg);
+            let mut wire = Vec::with_capacity(data.len() + 256);
+            senc.encode_into(&data, &mut wire, None).unwrap(); // warmup
+            let info = allocation_counter::measure(|| {
+                wire.clear();
+                senc.encode_into(&data, &mut wire, None).unwrap();
+            });
+            assert_eq!(
+                info.count_total, 0,
+                "Warm StreamEncoder({level:?}) allocated {} times ({} bytes)",
+                info.count_total, info.bytes_total
+            );
+
+            let mut sdec = StreamDecoder::new();
+            let mut out = vec![0u8; data.len()];
+            assert_eq!(
+                sdec.decode_into(&wire, &mut out, None)
+                    .unwrap()
+                    .output_written(),
+                data.len()
+            ); // warmup
+            let info = allocation_counter::measure(|| {
+                let n = sdec
+                    .decode_into(&wire, &mut out, None)
+                    .unwrap()
+                    .output_written();
+                assert_eq!(n, data.len());
+            });
+            assert_eq!(
+                info.count_total, 0,
+                "Warm StreamDecoder({level:?}) allocated {} times ({} bytes)",
+                info.count_total, info.bytes_total
+            );
+            assert_eq!(out, data);
+
+            // StreamReader direct-decode path: chunk 1 warms in_buf + block_decoder scratch,
+            // chunk 2 decodes directly into caller buf with ZERO allocations!
+            #[cfg(feature = "std")]
+            {
+                use std::io::Read;
+                let mut repeated = Vec::with_capacity(65_536);
+                repeated.extend_from_slice(&data[..32_768]);
+                repeated.extend_from_slice(&data[..32_768]);
+                let rep_wire = StreamEncoder::new(cfg)
+                    .encode_to_vec(&repeated, None)
+                    .unwrap();
+                let mut rdr = mlz::StreamReader::new(rep_wire.as_slice());
+                let mut chunk_buf = vec![0u8; 32_768];
+                let n1 = rdr.read(&mut chunk_buf).unwrap();
+                assert_eq!(n1, 32_768);
+                assert_eq!(&chunk_buf[..n1], &data[..32_768]);
+                let mut n2 = 0usize;
+                let info = allocation_counter::measure(|| {
+                    n2 = rdr.read(&mut chunk_buf).unwrap();
+                });
+                assert_eq!(
+                    info.count_total, 0,
+                    "Warm StreamReader({level:?}) direct read allocated {} times ({} bytes)",
+                    info.count_total, info.bytes_total
+                );
+                assert_eq!(n2, 32_768);
+                assert_eq!(&chunk_buf[..n2], &data[..32_768]);
+            }
+        }
+    }
+
+    // 7. ext::transforms perform ZERO heap allocations!
     #[cfg(feature = "ext-transforms")]
     {
         use mlz::ext::transforms::{

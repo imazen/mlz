@@ -246,20 +246,48 @@ impl SimdDecoder {
         if let Some(p) = pulse {
             p.check()?;
         }
-        let (lz, lit_sec_len, total_lits) = prescan_simd_block(block, dst.len())?;
+        let prescan = prescan_simd_block(block, dst.len())?;
+        self.decode_prescanned_with(dst, block, prescan, pulse, |_| {})
+    }
+
+    /// Decodes a pre-validated MinLZ v1.1 SIMD block into `dst`, invoking `on_chunk` on each
+    /// contiguous decoded output chunk in strict `0..dst.len()` order while it is hot in L1/L2
+    /// cache (used by `.mz` stream decoders for zero-re-read incremental XXH3-64 hashing).
+    pub(crate) fn decode_prescanned_with<F: FnMut(&[u8])>(
+        &mut self,
+        dst: &mut [u8],
+        block: &[u8],
+        prescan: (usize, usize, usize),
+        pulse: Option<&dyn Pulse>,
+        mut on_chunk: F,
+    ) -> CoreResult<()> {
+        if let Some(p) = pulse {
+            p.check()?;
+        }
+        let (lz, lit_sec_len, total_lits) = prescan;
         let limit = (1024 << (block[0] & 7)).min(MAX_CHUNK);
         let body = &block[1..];
         let lit_sec = &body[lz..lz + lit_sec_len];
         if lz == 0 {
             // Literals-only SIMD block: decode directly into `dst` (zero `lits.buf` alloc or extra copy).
-            self.decode_lits_direct(dst, lit_sec, pulse)?;
+            self.decode_lits_direct(dst, lit_sec, pulse, &mut on_chunk)?;
             return Ok(());
         }
         let mut lr = self.literals(lit_sec, total_lits)?;
         dst[0] = 0;
         let mut st = [0usize, 0, 1, 0];
         self.ensure_chunk_bufs(limit)?;
-        self.ops(dst, body, lz, limit, total_lits, &mut st, &mut lr, pulse)?;
+        self.ops(
+            dst,
+            body,
+            lz,
+            limit,
+            total_lits,
+            &mut st,
+            &mut lr,
+            pulse,
+            &mut on_chunk,
+        )?;
 
         // Copy any already-buffered remaining literals, then decode any remaining literal blocks
         // straight into `dst` to avoid an extra buffer-to-dst copy on literal-heavy blocks.
@@ -271,10 +299,11 @@ impl SimdDecoder {
         if rem_buf > 0 {
             self.lits.copy_stored(lr.body, l, n_lits);
             dst[d..d + rem_buf].copy_from_slice(&self.lits.buf[l..n_lits]);
+            on_chunk(&dst[d..d + rem_buf]);
             d += rem_buf;
         }
         if !lr.recs.is_empty() {
-            d += self.decode_lits_tail(&mut dst[d..], &mut lr, pulse)?;
+            d += self.decode_lits_tail(&mut dst[d..], &mut lr, pulse, &mut on_chunk)?;
         }
         if (n_lits == 0 && d == st[0]) || lr.pos != lr.end || d != dst.len() {
             return Err(BAD_SIMD);
@@ -282,11 +311,12 @@ impl SimdDecoder {
         Ok(())
     }
 
-    fn decode_lits_direct(
+    fn decode_lits_direct<F: FnMut(&[u8])>(
         &mut self,
         dst: &mut [u8],
         sec: &[u8],
         pulse: Option<&dyn Pulse>,
+        on_chunk: &mut F,
     ) -> CoreResult<()> {
         self.t.have = Default::default();
         let (t, n) = rvarint(sec).ok_or(BAD_SIMD)?;
@@ -301,18 +331,19 @@ impl SimdDecoder {
             end,
         };
         self.lits.blocks = 0;
-        let written = self.decode_lits_tail(dst, &mut lr, pulse)?;
+        let written = self.decode_lits_tail(dst, &mut lr, pulse, on_chunk)?;
         if written == 0 || lr.pos != lr.end || written != dst.len() {
             return Err(BAD_SIMD);
         }
         Ok(())
     }
 
-    fn decode_lits_tail(
+    fn decode_lits_tail<F: FnMut(&[u8])>(
         &mut self,
         dst: &mut [u8],
         r: &mut Reader<'_>,
         pulse: Option<&dyn Pulse>,
+        on_chunk: &mut F,
     ) -> CoreResult<usize> {
         let mut written = 0usize;
         while !r.recs.is_empty() {
@@ -328,6 +359,7 @@ impl SimdDecoder {
             if let Some(stored) = v {
                 dst[written..written + nv].copy_from_slice(&stored[..nv]);
             }
+            on_chunk(&dst[written..written + nv]);
             written += nv;
         }
         Ok(written)
@@ -356,7 +388,7 @@ impl SimdDecoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ops(
+    fn ops<F: FnMut(&[u8])>(
         &mut self,
         dst: &mut [u8],
         body: &[u8],
@@ -366,6 +398,7 @@ impl SimdDecoder {
         st: &mut [usize; 4],
         lr: &mut Reader<'_>,
         pulse: Option<&dyn Pulse>,
+        on_chunk: &mut F,
     ) -> CoreResult<()> {
         let (t, n) = rvarint(&body[..end]).ok_or(BAD_SIMD)?;
         if t > (end - n) as u64 {
@@ -461,12 +494,14 @@ impl SimdDecoder {
                     .fill(&mut self.t, lr, st[1], need, total_lits, pulse)?;
             }
             let (lits, at_off) = self.lits.chunk_lits(lr.body, st[1], st[1] + need);
+            let chunk_start = st[0];
             st[1] -= at_off;
             c.run(tier, dst, lits, out, st);
             st[1] += at_off;
             if st[3] != 0 || st[1] > self.lits.n {
                 return Err(BAD_SIMD);
             }
+            on_chunk(&dst[chunk_start..st[0]]);
             i += 1;
         }
         if r.pos == r.end {

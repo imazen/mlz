@@ -45,6 +45,12 @@ fn map_mlz_err(err: Error) -> io::Error {
     io::Error::new(kind, err)
 }
 
+enum ChunkReady {
+    Eof,
+    Buffered,
+    Direct(usize),
+}
+
 /// Streaming `.mz` reader implementing [`std::io::Read`] with bounded memory and full [`Limits`]
 /// enforcement.
 ///
@@ -55,6 +61,8 @@ pub struct StreamReader<R> {
     limits: Limits,
     verify_checksums: bool,
     block_decoder: BlockDecoder,
+    #[cfg(feature = "decode-simd")]
+    xxh3: zenhash::Xxh3,
     in_buf: Vec<u8>,
     decoded: Vec<u8>,
     decoded_len: usize,
@@ -86,6 +94,8 @@ impl<R: Read> StreamReader<R> {
             limits,
             verify_checksums: true,
             block_decoder: BlockDecoder::new(),
+            #[cfg(feature = "decode-simd")]
+            xxh3: zenhash::Xxh3::new(),
             in_buf: Vec::new(),
             decoded: Vec::new(),
             decoded_len: 0,
@@ -181,12 +191,12 @@ impl<R: Read> StreamReader<R> {
         Ok(())
     }
 
-    fn next_chunk(&mut self) -> io::Result<bool> {
+    fn next_chunk(&mut self, direct_dst: &mut [u8]) -> io::Result<ChunkReady> {
         loop {
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             if !self.read_header_or_eof(&mut hdr)? {
                 self.finished = true;
-                return Ok(false);
+                return Ok(ChunkReady::Eof);
             }
             let chunk_type = hdr[0];
             let chunk_len = read_chunk_len(&hdr[1..4]);
@@ -307,6 +317,25 @@ impl<R: Read> StreamReader<R> {
                         comp_so_far,
                     )
                     .map_err(map_mlz_err)?;
+                    if data_len > 0 && data_len <= direct_dst.len() {
+                        let dst = &mut direct_dst[..data_len];
+                        let mut c = 0u32;
+                        for piece in dst.chunks_mut(255 * 1024) {
+                            if let Err(e) = self.read_exact_checked(piece) {
+                                dst.fill(0);
+                                return Err(e);
+                            }
+                            if self.verify_checksums {
+                                c = crc32c::crc32c_update(c, piece);
+                            }
+                        }
+                        if self.verify_checksums && crc32c::mask_crc32c(c) != expected {
+                            dst.fill(0);
+                            return Err(map_mlz_err(Error::ChecksumMismatch));
+                        }
+                        self.stream_decoded += data_len as u64;
+                        return Ok(ChunkReady::Direct(data_len));
+                    }
                     ensure_scratch(&mut self.decoded, data_len).map_err(map_mlz_err)?;
                     let mut c = 0u32;
                     let mut tmp = core::mem::take(&mut self.decoded);
@@ -329,7 +358,7 @@ impl<R: Read> StreamReader<R> {
                     self.decoded_len = data_len;
                     self.decoded_pos = 0;
                     if data_len > 0 {
-                        return Ok(true);
+                        return Ok(ChunkReady::Buffered);
                     }
                 }
                 CHUNK_TYPE_COMPRESSED | CHUNK_TYPE_COMPRESSED_COMP_CRC => {
@@ -377,9 +406,28 @@ impl<R: Read> StreamReader<R> {
                     {
                         return Err(map_mlz_err(Error::ChecksumMismatch));
                     }
+                    if dlen > 0 && dlen <= direct_dst.len() {
+                        let dst = &mut direct_dst[..dlen];
+                        self.block_decoder.set_max_block_size(max_blk);
+                        if let Err(e) =
+                            self.block_decoder
+                                .decode_body_into(bhdr, block_bytes, dst, None)
+                        {
+                            dst.fill(0);
+                            return Err(map_mlz_err(e.decompose().0));
+                        }
+                        if self.verify_checksums
+                            && chunk_type == CHUNK_TYPE_COMPRESSED
+                            && crc32c::masked_crc32c(dst) != expected
+                        {
+                            dst.fill(0);
+                            return Err(map_mlz_err(Error::ChecksumMismatch));
+                        }
+                        self.stream_decoded += dlen as u64;
+                        return Ok(ChunkReady::Direct(dlen));
+                    }
                     ensure_scratch(&mut self.decoded, dlen).map_err(map_mlz_err)?;
-                    self.block_decoder = core::mem::take(&mut self.block_decoder)
-                        .with_limits(Limits::new().with_max_block_size(max_blk));
+                    self.block_decoder.set_max_block_size(max_blk);
                     self.block_decoder
                         .decode_body_into(bhdr, block_bytes, &mut self.decoded[..dlen], None)
                         .map_err(|e| map_mlz_err(e.decompose().0))?;
@@ -393,7 +441,7 @@ impl<R: Read> StreamReader<R> {
                     self.decoded_len = dlen;
                     self.decoded_pos = 0;
                     if dlen > 0 {
-                        return Ok(true);
+                        return Ok(ChunkReady::Buffered);
                     }
                 }
                 CHUNK_TYPE_SIMD => {
@@ -441,27 +489,58 @@ impl<R: Read> StreamReader<R> {
                     .map_err(map_mlz_err)?;
                     #[cfg(feature = "decode-simd")]
                     {
-                        crate::block::simd_decode::prescan_simd_block(
-                            &block_bytes[bhdr.body_offset()..],
-                            dlen,
-                        )
-                        .map_err(map_mlz_err)?;
-                        ensure_scratch(&mut self.decoded, dlen).map_err(map_mlz_err)?;
-                        self.block_decoder = core::mem::take(&mut self.block_decoder)
-                            .with_limits(Limits::new().with_max_block_size(max_blk));
-                        self.block_decoder
-                            .decode_body_into(bhdr, block_bytes, &mut self.decoded[..dlen], None)
-                            .map_err(|e| map_mlz_err(e.decompose().0))?;
-                        if self.verify_checksums
-                            && zenhash::xxh3_64(&self.decoded[..dlen]) != expected
-                        {
-                            return Err(map_mlz_err(Error::ChecksumMismatch));
+                        let body = &block_bytes[bhdr.body_offset()..];
+                        let prescan = crate::block::simd_decode::prescan_simd_block(body, dlen)
+                            .map_err(map_mlz_err)?;
+                        self.block_decoder.set_max_block_size(max_blk);
+                        let direct = dlen > 0 && dlen <= direct_dst.len();
+                        let dst = if direct {
+                            &mut direct_dst[..dlen]
+                        } else {
+                            ensure_scratch(&mut self.decoded, dlen).map_err(map_mlz_err)?;
+                            &mut self.decoded[..dlen]
+                        };
+                        if self.verify_checksums {
+                            self.xxh3.reset();
+                            let h = &mut self.xxh3;
+                            if let Err(e) = self.block_decoder.decode_simd_prescanned_with(
+                                body,
+                                dst,
+                                prescan,
+                                None,
+                                |chunk| h.update(chunk),
+                            ) {
+                                if direct {
+                                    dst.fill(0);
+                                }
+                                return Err(map_mlz_err(e.decompose().0));
+                            }
+                            if h.digest() != expected {
+                                if direct {
+                                    dst.fill(0);
+                                }
+                                return Err(map_mlz_err(Error::ChecksumMismatch));
+                            }
+                        } else if let Err(e) = self.block_decoder.decode_simd_prescanned_with(
+                            body,
+                            dst,
+                            prescan,
+                            None,
+                            |_| {},
+                        ) {
+                            if direct {
+                                dst.fill(0);
+                            }
+                            return Err(map_mlz_err(e.decompose().0));
                         }
                         self.stream_decoded += dlen as u64;
+                        if direct {
+                            return Ok(ChunkReady::Direct(dlen));
+                        }
                         self.decoded_len = dlen;
                         self.decoded_pos = 0;
                         if dlen > 0 {
-                            return Ok(true);
+                            return Ok(ChunkReady::Buffered);
                         }
                     }
                     #[cfg(not(feature = "decode-simd"))]
@@ -509,9 +588,10 @@ impl<R: Read> Read for StreamReader<R> {
             if self.finished {
                 return Ok(0);
             }
-            match self.next_chunk() {
-                Ok(true) => {}
-                Ok(false) => return Ok(0),
+            match self.next_chunk(buf) {
+                Ok(ChunkReady::Eof) => return Ok(0),
+                Ok(ChunkReady::Direct(n)) => return Ok(n),
+                Ok(ChunkReady::Buffered) => {}
                 Err(e) => return Err(self.fail(e)),
             }
         }

@@ -257,7 +257,8 @@ pub struct StreamDecoder {
     limits: Limits,
     verify_checksums: bool,
     block_decoder: BlockDecoder,
-    scratch: Vec<u8>,
+    #[cfg(feature = "decode-simd")]
+    xxh3: Option<zenhash::Xxh3>,
 }
 
 impl Default for StreamDecoder {
@@ -284,7 +285,8 @@ impl StreamDecoder {
             limits: Limits::stream_default(),
             verify_checksums: true,
             block_decoder: BlockDecoder::new(),
-            scratch: Vec::new(),
+            #[cfg(feature = "decode-simd")]
+            xxh3: None,
         }
     }
 
@@ -319,54 +321,35 @@ impl StreamDecoder {
     /// `Vec<u8>`.
     pub fn decode_to_vec(&mut self, src: &[u8], pulse: Option<&dyn Pulse>) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.decode_chunks(src, pulse, |chunk| {
-            out.try_reserve(chunk.len())
-                .map_err(|_| Error::AllocationFailed)?;
-            out.extend_from_slice(chunk);
-            Ok(())
-        })?;
+        let mut target = OutputTarget::Vec(&mut out);
+        self.decode_into_target(src, pulse, &mut target)?;
         Ok(out)
     }
 
     /// Decodes a complete `.mz` stream directly into `dst`, returning exact bytes consumed and
-    /// produced.
+    /// produced with zero intermediate copy buffer.
+    ///
+    /// On error (including checksum mismatch), any partially decoded bytes of the failing chunk
+    /// are cleared before returning `Err`.
     pub fn decode_into(
         &mut self,
         src: &[u8],
         dst: &mut [u8],
         pulse: Option<&dyn Pulse>,
     ) -> Result<DecodeOutcome> {
-        let mut written = 0usize;
-        let consumed = self.decode_chunks(src, pulse, |chunk| {
-            let end = written
-                .checked_add(chunk.len())
-                .ok_or(Error::InsufficientSpace {
-                    needed: usize::MAX,
-                    available: dst.len(),
-                })?;
-            if end > dst.len() {
-                return Err(Error::InsufficientSpace {
-                    needed: end,
-                    available: dst.len(),
-                });
-            }
-            dst[written..end].copy_from_slice(chunk);
-            written = end;
-            Ok(())
-        })?;
+        let mut target = OutputTarget::Slice { dst, written: 0 };
+        let consumed = self.decode_into_target(src, pulse, &mut target)?;
+        let written = target.written();
         Ok(DecodeOutcome::new(consumed, written))
     }
 
-    /// Core zero-overhead chunk state machine shared by `decode_to_vec` and `decode_into`.
-    fn decode_chunks<F>(
+    /// Core zero-copy chunk state machine shared by `decode_to_vec` and `decode_into`.
+    fn decode_into_target(
         &mut self,
         src: &[u8],
         pulse: Option<&dyn Pulse>,
-        mut on_output: F,
-    ) -> Result<usize>
-    where
-        F: FnMut(&[u8]) -> CoreResult<()>,
-    {
+        target: &mut OutputTarget<'_>,
+    ) -> Result<usize> {
         if src.is_empty() {
             return Err(at!(Error::CorruptData("empty stream")));
         }
@@ -493,8 +476,10 @@ impl StreamDecoder {
                     if verify && crc32c::masked_crc32c(data) != expected {
                         return Err(at!(Error::ChecksumMismatch));
                     }
+                    let slot = target.reserve_slot(data.len()).map_err(|e| at!(e))?;
+                    slot.copy_from_slice(data);
+                    target.commit(data.len());
                     stream_decoded += data.len() as u64;
-                    on_output(data).map_err(|e| at!(e))?;
                 }
                 CHUNK_TYPE_COMPRESSED | CHUNK_TYPE_COMPRESSED_COMP_CRC => {
                     if payload.len() < CHECKSUM_SIZE + 1 {
@@ -527,24 +512,24 @@ impl StreamDecoder {
                             return Err(at!(Error::ChecksumMismatch));
                         }
                     }
-                    ensure_scratch(&mut self.scratch, dlen).map_err(|e| at!(e))?;
-                    self.block_decoder = core::mem::take(&mut self.block_decoder)
-                        .with_limits(Limits::new().with_max_block_size(max_blk));
-                    self.block_decoder.decode_body_into(
-                        bhdr,
-                        block_bytes,
-                        &mut self.scratch[..dlen],
-                        pulse,
-                    )?;
-                    let out_slice = &self.scratch[..dlen];
+                    let slot = target.reserve_slot(dlen).map_err(|e| at!(e))?;
+                    self.block_decoder.set_max_block_size(max_blk);
+                    if let Err(err) =
+                        self.block_decoder
+                            .decode_body_into(bhdr, block_bytes, slot, pulse)
+                    {
+                        target.rollback(dlen);
+                        return Err(err);
+                    }
                     if verify
                         && chunk_type == CHUNK_TYPE_COMPRESSED
-                        && crc32c::masked_crc32c(out_slice) != expected
+                        && crc32c::masked_crc32c(slot) != expected
                     {
+                        target.rollback(dlen);
                         return Err(at!(Error::ChecksumMismatch));
                     }
+                    target.commit(dlen);
                     stream_decoded += dlen as u64;
-                    on_output(out_slice).map_err(|e| at!(e))?;
                 }
                 CHUNK_TYPE_SIMD => {
                     if !cur_hdr.uses_simd {
@@ -580,26 +565,40 @@ impl StreamDecoder {
                     #[cfg(feature = "decode-simd")]
                     {
                         total_decoded = next_total;
-                        crate::block::simd_decode::prescan_simd_block(
-                            &block_bytes[bhdr.body_offset()..],
-                            dlen,
-                        )
-                        .map_err(|e| at!(e))?;
-                        ensure_scratch(&mut self.scratch, dlen).map_err(|e| at!(e))?;
-                        self.block_decoder = core::mem::take(&mut self.block_decoder)
-                            .with_limits(Limits::new().with_max_block_size(max_blk));
-                        self.block_decoder.decode_body_into(
-                            bhdr,
-                            block_bytes,
-                            &mut self.scratch[..dlen],
+                        let body = &block_bytes[bhdr.body_offset()..];
+                        let prescan = crate::block::simd_decode::prescan_simd_block(body, dlen)
+                            .map_err(|e| at!(e))?;
+                        let slot = target.reserve_slot(dlen).map_err(|e| at!(e))?;
+                        self.block_decoder.set_max_block_size(max_blk);
+                        if verify {
+                            let h = self.xxh3.get_or_insert_with(zenhash::Xxh3::new);
+                            h.reset();
+                            if let Err(err) = self.block_decoder.decode_simd_prescanned_with(
+                                body,
+                                slot,
+                                prescan,
+                                pulse,
+                                |chunk| h.update(chunk),
+                            ) {
+                                target.rollback(dlen);
+                                return Err(err);
+                            }
+                            if h.digest() != expected {
+                                target.rollback(dlen);
+                                return Err(at!(Error::ChecksumMismatch));
+                            }
+                        } else if let Err(err) = self.block_decoder.decode_simd_prescanned_with(
+                            body,
+                            slot,
+                            prescan,
                             pulse,
-                        )?;
-                        let out_slice = &self.scratch[..dlen];
-                        if verify && zenhash::xxh3_64(out_slice) != expected {
-                            return Err(at!(Error::ChecksumMismatch));
+                            |_| {},
+                        ) {
+                            target.rollback(dlen);
+                            return Err(err);
                         }
+                        target.commit(dlen);
                         stream_decoded += dlen as u64;
-                        on_output(out_slice).map_err(|e| at!(e))?;
                     }
                     #[cfg(not(feature = "decode-simd"))]
                     {
@@ -631,6 +630,70 @@ impl StreamDecoder {
     }
 }
 
+/// Zero-copy output destination for [`StreamDecoder::decode_into`] and
+/// [`StreamDecoder::decode_to_vec`].
+enum OutputTarget<'a> {
+    Slice { dst: &'a mut [u8], written: usize },
+    Vec(&'a mut Vec<u8>),
+}
+
+impl OutputTarget<'_> {
+    #[inline]
+    fn written(&self) -> usize {
+        match self {
+            Self::Slice { written, .. } => *written,
+            Self::Vec(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn reserve_slot(&mut self, len: usize) -> CoreResult<&mut [u8]> {
+        match self {
+            Self::Slice { dst, written } => {
+                let end = written.checked_add(len).ok_or(Error::InsufficientSpace {
+                    needed: usize::MAX,
+                    available: dst.len(),
+                })?;
+                if end > dst.len() {
+                    return Err(Error::InsufficientSpace {
+                        needed: end,
+                        available: dst.len(),
+                    });
+                }
+                Ok(&mut dst[*written..end])
+            }
+            Self::Vec(v) => {
+                v.try_reserve(len).map_err(|_| Error::AllocationFailed)?;
+                let start = v.len();
+                v.resize(start + len, 0);
+                Ok(&mut v[start..start + len])
+            }
+        }
+    }
+
+    #[inline]
+    fn commit(&mut self, len: usize) {
+        if let Self::Slice { written, .. } = self {
+            *written += len;
+        }
+    }
+
+    #[cold]
+    fn rollback(&mut self, len: usize) {
+        match self {
+            Self::Slice { dst, written } => {
+                if let Some(slot) = dst.get_mut(*written..*written + len) {
+                    slot.fill(0);
+                }
+            }
+            Self::Vec(v) => {
+                let new_len = v.len().saturating_sub(len);
+                v.truncate(new_len);
+            }
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn check_cumulative_limits(
     limits: &Limits,
@@ -648,10 +711,11 @@ pub(crate) fn check_cumulative_limits(
     Ok(next)
 }
 
+#[cfg(feature = "std")]
 #[inline]
 pub(crate) fn ensure_scratch(buf: &mut Vec<u8>, need: usize) -> CoreResult<()> {
     if buf.len() < need {
-        buf.try_reserve_exact(need - buf.len())
+        buf.try_reserve(need - buf.len())
             .map_err(|_| Error::AllocationFailed)?;
         buf.resize(need, 0);
     }

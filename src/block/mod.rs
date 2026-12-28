@@ -268,19 +268,28 @@ impl SimdBlockDecoder {
             .check_block(src.len(), dlen)
             .map_err(|e| at!(e))?;
         let body = &src[hdr.body_offset()..];
-        match hdr.format() {
+        let prescan = match hdr.format() {
             BlockFormat::Classic => {
                 return Err(at!(Error::UnsupportedBlockFormat(BlockFormat::Classic)));
             }
             BlockFormat::Simd => {
                 // Reject structurally corrupt SIMD headers BEFORE allocating `dlen` bytes!
-                simd_decode::prescan_simd_block(body, dlen).map_err(|e| at!(e))?;
+                Some(simd_decode::prescan_simd_block(body, dlen).map_err(|e| at!(e))?)
             }
-            BlockFormat::Literal => {}
-        }
+            BlockFormat::Literal => None,
+        };
         let mut out = bytemuck::allocation::try_zeroed_vec::<u8>(dlen)
             .map_err(|_| at!(Error::AllocationFailed))?;
-        self.decode_into(src, &mut out, pulse)?;
+        if let Some(ps) = prescan {
+            let simd = self.simd_mut()?;
+            simd.decode_prescanned_with(&mut out[..dlen], body, ps, pulse, |_| {})
+                .map_err(|e| at!(e))?;
+        } else {
+            if let Some(p) = pulse {
+                p.check().map_err(|r| at!(Error::Stopped(r)))?;
+            }
+            out[..dlen].copy_from_slice(body);
+        }
         Ok(out)
     }
 }
@@ -344,6 +353,26 @@ impl BlockDecoder {
     #[inline]
     pub const fn limits(&self) -> Limits {
         self.limits
+    }
+
+    #[cfg(feature = "stream")]
+    #[inline]
+    pub(crate) fn set_max_block_size(&mut self, max: usize) {
+        self.limits = Limits::new().with_max_block_size(max);
+    }
+
+    #[cfg(all(feature = "stream", feature = "decode-simd"))]
+    pub(crate) fn decode_simd_prescanned_with<F: FnMut(&[u8])>(
+        &mut self,
+        body: &[u8],
+        dst: &mut [u8],
+        prescan: (usize, usize, usize),
+        pulse: Option<&dyn Pulse>,
+        on_chunk: F,
+    ) -> Result<()> {
+        let simd = self.simd_mut();
+        simd.decode_prescanned_with(dst, body, prescan, pulse, on_chunk)
+            .map_err(|e| at!(e))
     }
 
     /// Estimates working memory required to decode `header` (excluding caller's output buffer).
