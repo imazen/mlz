@@ -313,4 +313,75 @@ fn envelope_composable_roundtrip_and_limits() {
     let err =
         decode_envelope(&frame, Limits::new().with_max_output_size(Some(1024)), None).unwrap_err();
     assert!(matches!(*err.error(), Error::OutputLimitExceeded { .. }));
+
+    // Exercise every TransformId (single-plane and multi-plane where applicable) + header inspection
+    let buf = Rng::make_structured(4096, 0x55AA_1234);
+    for (tid, multi) in [
+        (TransformId::None, false),
+        (TransformId::Bss2, false),
+        (TransformId::Bss2, true),
+        (TransformId::Bss4, true),
+        (TransformId::Bss8, false),
+        (TransformId::Bss8, true),
+        (TransformId::ZsplitF32, false),
+        (TransformId::ZsplitBf16, false),
+        (TransformId::ZsplitBf16, true),
+        (TransformId::ZigzagI8, false),
+        (TransformId::DeltaU8, false),
+        (TransformId::FloatTotalOrderF32, false),
+        (TransformId::FloatTotalOrderF64, false),
+    ] {
+        let mut codec = MinLzBlockCodec::new(Level::Fastest).with_limits(Limits::new());
+        let f = encode_envelope(&buf, tid, &mut codec, multi, None).unwrap();
+        let hdr = mlz::ext::envelope::parse_envelope_header(&f).unwrap();
+        assert_eq!(hdr.transform(), tid);
+        assert!(matches!(
+            hdr.codec(),
+            mlz::ext::envelope::CodecId::MinLzBlock | mlz::ext::envelope::CodecId::Stored
+        ));
+        assert_eq!(hdr.is_multi_plane(), multi);
+        assert_eq!(hdr.uncompressed_len(), buf.len());
+        let back = decode_envelope(&f, Limits::new(), None).unwrap();
+        assert_eq!(back, buf, "envelope tid={tid:?} multi={multi}");
+        assert!(!format!("{codec:?}{hdr:?}").is_empty());
+    }
+
+    // Envelope header & corrupt payload errors
+    assert!(mlz::ext::envelope::parse_envelope_header(&[]).is_err());
+    assert!(mlz::ext::envelope::parse_envelope_header(b"BAD!12345").is_err());
+    assert!(mlz::ext::envelope::parse_envelope_header(b"MLZX\x99\x00\x00\x00\x00").is_err());
+    assert!(mlz::ext::envelope::parse_envelope_header(b"MLZX\x01\x7f\x00\x00\x00").is_err());
+    assert!(mlz::ext::envelope::parse_envelope_header(b"MLZX\x01\x00\x7f\x00\x00").is_err());
+
+    // Contiguous bf16 split/join + narrow overflow returning Ok(false) + transform error checks
+    let mut bf_mid = vec![0u8; 256];
+    let mut bf_back = vec![0u8; 256];
+    transforms::zsplit_bf16_contiguous(&buf[..256], &mut bf_mid).unwrap();
+    transforms::zjoin_bf16_contiguous(&bf_mid, &mut bf_back).unwrap();
+    assert_eq!(bf_back, &buf[..256]);
+
+    let big_u16: Vec<u8> = [0u16, 300u16]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut n8 = [0u8; 2];
+    assert!(!narrow_u16_to_u8(&big_u16, &mut n8).unwrap());
+    let big_u32: Vec<u8> = [0u32, 70_000u32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut n16 = [0u8; 4];
+    assert!(!narrow_u32_to_u16(&big_u32, &mut n16).unwrap());
+    assert!(byte_shuffle(&buf[..16], &mut bf_mid[..16], 0, BytePlaneOrder::LsbFirst).is_err());
+    assert!(byte_unshuffle(&buf[..16], &mut bf_mid[..16], 0, BytePlaneOrder::LsbFirst).is_err());
+    assert!(zigzag_encode_i16(&buf[..3], &mut bf_mid[..3]).is_err());
+    assert!(delta_encode_u32(&buf[..5], &mut bf_mid[..5]).is_err());
+
+    // FlatRans16 & SimdRans16 limit rejections
+    let mut f_lim = FlatRans16::new().with_limits(Limits::new().with_max_output_size(Some(64)));
+    let f_big = FlatRans16::new().encode_framed(&buf[..512], None).unwrap();
+    assert!(f_lim.decode_framed(&f_big, None).is_err());
+    let mut s_lim = SimdRans16::new().with_limits(Limits::new().with_max_output_size(Some(64)));
+    let s_big = SimdRans16::new().encode_framed(&buf[..512], None).unwrap();
+    assert!(s_lim.decode_framed(&s_big, None).is_err());
 }

@@ -93,6 +93,12 @@ impl ClassicDecoder {
         self.limits
     }
 
+    /// Updates resource and compression-bomb [`Limits`] in place while keeping decoder scratch.
+    #[inline]
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
     /// Decodes a Literal or Classic MinLZ block from `src` into `dst` with zero heap allocation.
     ///
     /// Returns [`Error::UnsupportedBlockFormat`] if `src` is a MinLZ v1.1 SIMD block.
@@ -204,6 +210,12 @@ impl SimdBlockDecoder {
     #[inline]
     pub const fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Updates resource and compression-bomb [`Limits`] in place while keeping decoder scratch.
+    #[inline]
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
     }
 
     /// Estimates working memory required to decode `header` (excluding caller's output buffer).
@@ -429,6 +441,12 @@ impl BlockDecoder {
     #[inline]
     pub const fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Updates resource and compression-bomb [`Limits`] in place while keeping decoder scratch.
+    #[inline]
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
     }
 
     #[cfg(feature = "stream")]

@@ -266,6 +266,7 @@ fn block_encode_into_and_limit_checks() {
     let err = big_check.decode_to_vec(&dst[..n], None).unwrap_err();
     assert!(matches!(*err.error(), Error::BlockSizeLimitExceeded { .. }));
     assert!(max_encoded_block_len(MAX_BLOCK_SIZE + 1).is_none());
+    assert_eq!(max_encoded_block_len(0), Some(1));
 
     // Standalone pivco::Encoder::encode_into must return InsufficientSpace (never panic)
     // on undersized buffers and return the exact bytes written on oversized buffers.
@@ -336,4 +337,265 @@ fn best_tables_epoch_matches_fresh_encoder_and_tracks_retained_bytes() {
     }
     assert!(dec.retained_bytes() > 0);
     assert!(simd_dec.retained_bytes() > 0);
+}
+
+#[test]
+fn error_display_limits_and_block_api_surface() {
+    use mlz::StopReason;
+
+    fn assert_send<T: Send>() {}
+    assert_send::<BlockEncoder>();
+    assert_send::<BlockDecoder>();
+    assert_send::<ClassicDecoder>();
+    assert_send::<SimdBlockDecoder>();
+    assert_send::<pivco::Encoder>();
+    assert_send::<pivco::Decoder>();
+    assert_send::<pivco::Table>();
+    assert_send::<pivco::Shaper>();
+    assert_send::<Error>();
+
+    // Display coverage for every BlockFormat and Error variant
+    for fmt in [
+        BlockFormat::Literal,
+        BlockFormat::Classic,
+        BlockFormat::Simd,
+    ] {
+        assert!(!format!("{fmt}").is_empty());
+    }
+    let errors = [
+        Error::InvalidHeader,
+        Error::CorruptData("bad"),
+        Error::TrailingData,
+        Error::ChecksumMismatch,
+        Error::InsufficientSpace {
+            needed: 10,
+            available: 5,
+        },
+        Error::OutputLimitExceeded {
+            declared: 20,
+            limit: 10,
+        },
+        Error::ExpansionRatioExceeded {
+            compressed: 10,
+            declared: 2000,
+            max_ratio: 100,
+        },
+        Error::BlockSizeLimitExceeded {
+            declared: 9_000_000,
+            limit: MAX_BLOCK_SIZE,
+        },
+        Error::SkippableLimitExceeded,
+        Error::InputTooLarge {
+            len: 9_000_000,
+            max: MAX_BLOCK_SIZE,
+        },
+        Error::UnsupportedBlockFormat(BlockFormat::Simd),
+        Error::UnsupportedChunk(0x21),
+        Error::UnsupportedFeature("v1.2 dict"),
+        Error::InvalidConfig("bad cfg"),
+        Error::AllocationFailed,
+        Error::from(StopReason::Cancelled),
+    ];
+    for e in errors {
+        let msg = format!("{e}");
+        assert!(!msg.is_empty());
+        let _: &dyn core::error::Error = &e;
+    }
+
+    // Limits presets, clamping, accessors, and checks
+    let strict = Limits::strict();
+    assert_eq!(strict.max_output_size(), Some(16 << 20));
+    assert_eq!(strict.max_block_size(), MAX_BLOCK_SIZE);
+    assert_eq!(strict.max_expansion_ratio(), Some(100));
+    assert_eq!(strict.max_skippable_bytes(), 1 << 20);
+    assert_eq!(strict.max_skippable_chunks(), 256);
+    assert_eq!(strict.max_empty_streams(), 8);
+    assert_eq!(Limits::default(), Limits::new());
+    let custom = Limits::unbounded()
+        .with_max_block_size(MAX_BLOCK_SIZE + 999)
+        .with_max_output_size(Some(8192))
+        .with_max_expansion_ratio(Some(10))
+        .with_max_skippable_bytes(512)
+        .with_max_skippable_chunks(4)
+        .with_max_empty_streams(2);
+    assert_eq!(custom.max_block_size(), MAX_BLOCK_SIZE);
+    assert_eq!(custom.max_skippable_bytes(), 512);
+    assert_eq!(custom.max_skippable_chunks(), 4);
+    assert_eq!(custom.max_empty_streams(), 2);
+    assert!(custom.check_stream_output(100, 9000).is_err());
+    assert!(custom.check_stream_output(100, 6000).is_err());
+    assert!(custom.check_stream_output(1000, 6000).is_ok());
+
+    // parse_block_header error cases
+    assert_eq!(parse_block_header(&[]), Err(Error::InvalidHeader));
+    assert_eq!(parse_block_header(&[0x01]), Err(Error::InvalidHeader));
+    assert_eq!(parse_block_header(&[0x01, 0x00]), Err(Error::InvalidHeader));
+    assert_eq!(parse_block_header(&[0x00, 0x80]), Err(Error::InvalidHeader));
+    // Unsupported block type 2 (e.g. future dict block)
+    let mut bad_type = vec![0x00];
+    let v = (2u64 << 24) | 1024;
+    let mut x = v;
+    while x >= 0x80 {
+        bad_type.push((x as u8) | 0x80);
+        x >>= 7;
+    }
+    bad_type.push(x as u8);
+    bad_type.push(0);
+    assert!(matches!(
+        parse_block_header(&bad_type),
+        Err(Error::UnsupportedFeature(_))
+    ));
+    // Classic block larger than 8 MiB
+    let mut too_big = vec![0x00];
+    let mut x = (MAX_BLOCK_SIZE + 1) as u64;
+    while x >= 0x80 {
+        too_big.push((x as u8) | 0x80);
+        x >>= 7;
+    }
+    too_big.push(x as u8);
+    too_big.push(0);
+    assert!(matches!(
+        parse_block_header(&too_big),
+        Err(Error::BlockSizeLimitExceeded { .. })
+    ));
+
+    // BlockEncoder / BlockDecoder / ClassicDecoder / SimdBlockDecoder extra API methods
+    let src = Rng::make_structured(16_384, 0xABCD);
+    let mut enc = BlockEncoder::new(Level::Fastest);
+    assert_eq!(enc.level(), Level::Fastest);
+    assert!(!enc.level().is_simd());
+    let classic_wire = enc.encode_to_vec(&src, None).unwrap();
+    enc.set_level(Level::FastestSimd);
+    enc.set_simd_options(
+        SimdOptions::new()
+            .with_long_runs(true)
+            .with_no_overlap(true)
+            .with_split_cost(true)
+            .with_shape_tables(true),
+    );
+    assert!(enc.level().is_simd());
+    let mut appended = vec![0xAA, 0xBB];
+    let appended_len = enc.encode_append(&src, &mut appended, None).unwrap();
+    let simd_wire = &appended[2..2 + appended_len];
+    let lit_wire = compress_block(b"short", Level::Uncompressed).unwrap();
+
+    let hdr_c = parse_block_header(&classic_wire).unwrap();
+    assert!(hdr_c.simd_chunk_limit().is_none());
+    assert_eq!(
+        BlockDecoder::estimate_resources(&hdr_c).peak_memory_bytes_max(),
+        0
+    );
+    let hdr_s = parse_block_header(simd_wire).unwrap();
+    assert!(hdr_s.simd_chunk_limit().is_some());
+    let est = SimdBlockDecoder::estimate_resources(&hdr_s);
+    assert!(est.peak_memory_bytes_max() >= est.peak_memory_bytes_est());
+    assert!(est.peak_memory_bytes_est() > 0);
+
+    let cdec = ClassicDecoder::default().with_max_output_size(Some(65_536));
+    assert_eq!(cdec.limits().max_output_size(), Some(65_536));
+    assert_eq!(cdec.decode_to_vec(&classic_wire, None).unwrap(), src);
+    assert_eq!(cdec.decode_to_vec(&lit_wire, None).unwrap(), b"short");
+    assert!(matches!(
+        *cdec.decode_to_vec(simd_wire, None).unwrap_err().error(),
+        Error::UnsupportedBlockFormat(BlockFormat::Simd)
+    ));
+    let mut tiny = [0u8; 4];
+    assert!(matches!(
+        cdec.decode_into(&classic_wire, &mut tiny, None),
+        Err(Error::InsufficientSpace { .. })
+    ));
+
+    let mut sdec = SimdBlockDecoder::default().with_max_output_size(Some(65_536));
+    assert_eq!(sdec.limits().max_output_size(), Some(65_536));
+    assert_eq!(sdec.decode_to_vec(simd_wire, None).unwrap(), src);
+    assert_eq!(sdec.decode_to_vec(&lit_wire, None).unwrap(), b"short");
+    assert!(matches!(
+        *sdec.decode_to_vec(&classic_wire, None).unwrap_err().error(),
+        Error::UnsupportedBlockFormat(BlockFormat::Classic)
+    ));
+    assert!(matches!(
+        *sdec
+            .decode_into(simd_wire, &mut tiny, None)
+            .unwrap_err()
+            .error(),
+        Error::InsufficientSpace { .. }
+    ));
+
+    let mut bdec = BlockDecoder::default().with_max_output_size(Some(65_536));
+    assert_eq!(bdec.limits().max_output_size(), Some(65_536));
+    let mut full_dst = vec![0u8; src.len()];
+    let outcome = bdec.decode_into(simd_wire, &mut full_dst, None).unwrap();
+    assert_eq!(outcome.input_consumed(), simd_wire.len());
+    assert_eq!(outcome.output_written(), src.len());
+    assert!(!format!("{enc:?}{bdec:?}{cdec:?}{sdec:?}").is_empty());
+
+    // PivCo Table nibble header, histogram, encode_into, encode_append, Shaper::shape_range, errors
+    let mut penc = pivco::Encoder::default();
+    let mut pdec = pivco::Decoder::default();
+    assert!(pivco::Decoder::working_memory_bound() > 0);
+    let mut hist = [0u64; 256];
+    penc.histogram(&mut hist, &src);
+    let mut lens = [0u8; 256];
+    assert!(pivco::build_lengths(&hist, &mut lens));
+    let mut shaper = pivco::Shaper::try_new().unwrap();
+    let _ = shaper.shape_range(&hist, &mut lens, 0, 256);
+
+    let mut tab = pivco::Table::default();
+    assert!(!tab.valid());
+    tab.set_lengths(&lens).unwrap();
+    assert!(tab.valid());
+    assert_eq!(tab.lengths(), &lens);
+    let expected_len = tab.encoded_block_len(&hist).unwrap();
+
+    let mut hdr_bytes = Vec::new();
+    tab.write_nibble_header(&mut hdr_bytes).unwrap();
+    let (tab2, used) = pivco::Table::read_nibble_header(&hdr_bytes).unwrap();
+    assert_eq!(used, hdr_bytes.len());
+    assert_eq!(tab2.lengths(), tab.lengths());
+    let mut tab3 = pivco::Table::default();
+    assert_eq!(tab3.read_nibble_header_into(&hdr_bytes).unwrap(), used);
+
+    let mut pbuf = vec![0u8; expected_len + 16];
+    let written = penc.encode_into(&src, &tab, &mut pbuf, None).unwrap();
+    assert_eq!(written, expected_len);
+    assert!(matches!(
+        *penc
+            .encode_into(&src, &tab, &mut pbuf[..expected_len - 1], None)
+            .unwrap_err()
+            .error(),
+        Error::InsufficientSpace { .. }
+    ));
+    let mut papp = Vec::new();
+    let app_n = penc.encode_append(&src, &tab, &mut papp, None).unwrap();
+    assert_eq!(app_n, expected_len);
+    assert_eq!(&pbuf[..written], papp.as_slice());
+    let mut pout = vec![0u8; src.len()];
+    pdec.decode_into(&pbuf[..written], &mut pout, &tab2, None)
+        .unwrap();
+    assert_eq!(pout, src);
+    assert!(!format!("{penc:?}{pdec:?}{tab:?}{shaper:?}").is_empty());
+    assert_eq!(Level::default(), Level::FastestSimd);
+    assert_eq!(
+        SimdOptions::fast_decode(),
+        SimdOptions::new()
+            .with_op_cost(2)
+            .unwrap()
+            .with_shape_tables(true)
+            .with_small_chunks(true)
+            .with_tight_chunk_limit(true)
+    );
+    bdec.set_limits(Limits::strict());
+    assert_eq!(bdec.limits(), Limits::strict());
+    sdec.set_limits(Limits::strict());
+    assert_eq!(sdec.limits(), Limits::strict());
+
+    // Invalid PivCo tables rejected cleanly
+    assert!(pivco::Table::from_lengths(&[0u8; 256]).is_err());
+    let mut too_deep = [0u8; 256];
+    too_deep[0] = 12;
+    assert!(pivco::Table::from_lengths(&too_deep).is_err());
+    let mut bad_kraft = [0u8; 256];
+    bad_kraft[0] = 1;
+    bad_kraft[1] = 2;
+    assert!(pivco::Table::from_lengths(&bad_kraft).is_err());
 }

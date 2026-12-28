@@ -90,18 +90,26 @@ pub struct StreamReader<R> {
     sticky_err: Option<(io::ErrorKind, alloc::string::String)>,
 }
 
+impl<R> core::fmt::Debug for StreamReader<R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamReader")
+            .field("limits", &self.limits)
+            .field("verify_checksums", &self.verify_checksums)
+            .field("ignore_stream_identifier", &self.ignore_stream_identifier)
+            .field("header", &self.header)
+            .field("total_decoded", &self.total_decoded)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read> StreamReader<R> {
     /// Wraps `inner` with safe default [`Limits::stream_default()`].
     #[inline]
     pub fn new(inner: R) -> Self {
-        Self::with_limits(inner, Limits::stream_default())
-    }
-
-    /// Wraps `inner` with custom [`Limits`].
-    pub fn with_limits(inner: R, limits: Limits) -> Self {
         Self {
             inner,
-            limits,
+            limits: Limits::stream_default(),
             verify_checksums: true,
             ignore_stream_identifier: false,
             user_chunk_cbs: Vec::new(),
@@ -124,6 +132,26 @@ impl<R: Read> StreamReader<R> {
             empty_streams: 0,
             sticky_err: None,
         }
+    }
+
+    /// Configures resource and compression-bomb [`Limits`].
+    #[inline]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Convenience setter for [`Limits::with_max_output_size`].
+    #[inline]
+    pub fn with_max_output_size(mut self, max: Option<u64>) -> Self {
+        self.limits = self.limits.with_max_output_size(max);
+        self
+    }
+
+    /// Returns the configured [`Limits`].
+    #[inline]
+    pub const fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Enables or disables CRC-32C / XXH3-64 checksum verification (enabled by default).
@@ -1225,6 +1253,16 @@ pub struct StreamReadSeeker<R> {
     saved_header: Option<StreamHeader>,
 }
 
+impl<R> core::fmt::Debug for StreamReadSeeker<R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamReadSeeker")
+            .field("pos", &self.pos)
+            .field("total_uncomp", &self.total_uncomp)
+            .field("index_entries", &self.index.entries().len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> StreamReadSeeker<R> {
     /// Returns the loaded [`StreamIndex`].
     #[inline]
@@ -1362,6 +1400,18 @@ pub struct StreamWriter<W> {
     comp_written: u64,
     index: Option<StreamIndex>,
     sticky_err: Option<(io::ErrorKind, alloc::string::String)>,
+}
+
+#[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
+impl<W> core::fmt::Debug for StreamWriter<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamWriter")
+            .field("config", &self.encoder.config())
+            .field("wrote_header", &self.wrote_header)
+            .field("uncomp_written", &self.uncomp_written)
+            .field("comp_written", &self.comp_written)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(any(feature = "encode-classic", feature = "encode-simd"))]

@@ -86,6 +86,22 @@ pub enum Level {
     UltraSimd,
 }
 
+impl Default for Level {
+    /// Defaults to [`Level::FastestSimd`] when `encode-simd` is enabled, or [`Level::Fastest`]
+    /// in classic-only builds.
+    #[inline]
+    fn default() -> Self {
+        #[cfg(feature = "encode-simd")]
+        {
+            Self::FastestSimd
+        }
+        #[cfg(not(feature = "encode-simd"))]
+        {
+            Self::Fastest
+        }
+    }
+}
+
 impl Level {
     /// Maps an upstream MinLZ numeric level (`-1..=9`) to [`Level`].
     #[inline]
@@ -172,6 +188,24 @@ impl SimdOptions {
             delta_literals: false,
             op_cost: 0,
             tight_chunk_limit: false,
+        }
+    }
+
+    /// Standard-wire fast-decode archive preset (`op_cost = 2`, `shape_tables`, `small_chunks`,
+    /// `tight_chunk_limit`): trades a fraction of a percent of ratio on `SmallestSimd` /
+    /// `UltraSimd` for substantially faster decoding while remaining 100% standard MinLZ v1.1.
+    #[inline]
+    pub const fn fast_decode() -> Self {
+        Self {
+            no_overlap: false,
+            split_cost: false,
+            long_runs: false,
+            shape_tables: true,
+            small_chunks: true,
+            literals_only: false,
+            delta_literals: false,
+            op_cost: 2,
+            tight_chunk_limit: true,
         }
     }
 

@@ -258,10 +258,8 @@ fn stream_checksum_and_protocol_errors() {
     assert!(matches!(*err.error(), Error::CorruptData(_)));
 
     // StreamReader enforces max_output_size and sticky errors
-    let mut reader = StreamReader::with_limits(
-        simd_stream.as_slice(),
-        Limits::stream_default().with_max_output_size(Some(1024)),
-    );
+    let mut reader = StreamReader::new(simd_stream.as_slice())
+        .with_limits(Limits::stream_default().with_max_output_size(Some(1024)));
     let mut sink = Vec::new();
     let io_err = reader.read_to_end(&mut sink).unwrap_err();
     assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
@@ -518,5 +516,80 @@ fn stream_concurrent_encode_and_decode_parity_and_safety() {
                 .kind(),
             std::io::ErrorKind::InvalidData
         );
+
+        // Verify checksum bypass, getters, Debug, and StreamIndex unit APIs
+        let mut no_chk = StreamDecoder::new()
+            .with_max_output_size(Some(64 << 20))
+            .with_verify_checksums(false);
+        assert_eq!(no_chk.limits().max_output_size(), Some(64 << 20));
+        let bypass_out = no_chk.decode_to_vec(&bad, None).unwrap();
+        assert_eq!(bypass_out, data);
+
+        let mut no_chk_rdr = StreamReader::new(bad.as_slice())
+            .with_max_output_size(Some(64 << 20))
+            .with_verify_checksums(false);
+        assert_eq!(no_chk_rdr.limits().max_output_size(), Some(64 << 20));
+        let mut bypass_io = Vec::new();
+        no_chk_rdr.read_to_end(&mut bypass_io).unwrap();
+        assert_eq!(bypass_io, data);
+        assert!(!format!("{no_chk:?}{no_chk_rdr:?}").is_empty());
+        let _ = no_chk_rdr.get_ref();
+        let _ = no_chk_rdr.into_inner();
     }
+
+    // StreamConfig accessors + StreamEncoder::config + StreamWriter/Seeker Debug + StreamIndex APIs
+    let cfg = StreamConfig::new()
+        .with_level(Level::FastestSimd)
+        .with_block_size(64 * 1024)
+        .with_padding(256)
+        .with_concurrency(2)
+        .with_index(true);
+    assert_eq!(cfg.level(), Level::FastestSimd);
+    assert_eq!(cfg.block_size(), 64 * 1024);
+    assert_eq!(cfg.padding(), 256);
+    assert_eq!(cfg.concurrency(), 2);
+    let mut enc = StreamEncoder::new(cfg);
+    assert_eq!(enc.config(), cfg);
+    let (_enc_wire, enc_idx) = enc.encode_with_index(&data[..128 * 1024], None).unwrap();
+    assert_eq!(enc_idx.unwrap().total_uncompressed(), Some(128 * 1024));
+
+    let mut sw = StreamWriter::with_config(Vec::new(), cfg).unwrap();
+    let _ = sw.get_ref();
+    assert!(!format!("{sw:?}").is_empty());
+    sw.write_all(&data[..128 * 1024]).unwrap();
+    let (wire, idx_opt) = sw.finish_with_index().unwrap();
+    let idx = idx_opt.unwrap();
+    assert!(!idx.entries().is_empty());
+    assert_eq!(idx.est_block_uncomp(), 64 * 1024);
+    assert_eq!(idx.total_uncompressed(), Some(128 * 1024));
+    let pair = idx.find_offset(70_000);
+    assert!(pair.uncompressed <= 70_000);
+
+    let seeker = StreamReader::new(std::io::Cursor::new(wire.as_slice()))
+        .into_read_seeker(Some(idx.clone()))
+        .unwrap();
+    assert_eq!(seeker.index(), &idx);
+    assert!(!format!("{seeker:?}").is_empty());
+    let _ = seeker.get_ref();
+    let _ = seeker.into_inner();
+
+    let mut manual_idx = StreamIndex::new(65_536);
+    manual_idx.add(0, 0).unwrap();
+    manual_idx.add(1000, 65_536).unwrap();
+    assert_eq!(manual_idx.entries().len(), 2);
+    let mut manual_wire = Vec::new();
+    manual_idx
+        .append_to(&mut manual_wire, Some(131_072), Some(2_048))
+        .unwrap();
+    let (parsed_idx, rest) = StreamIndex::parse(&manual_wire).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(parsed_idx.total_uncompressed(), Some(131_072));
+    assert_eq!(parsed_idx.total_compressed(), Some(2_048));
+    manual_idx.reset(32_768);
+    assert!(manual_idx.entries().is_empty());
+    assert_eq!(manual_idx.est_block_uncomp(), 32_768);
+    assert!(StreamIndex::parse(&[]).is_err());
+    assert!(StreamIndex::parse(&[0x40, 0x00, 0x00, 0x00]).is_err());
+    assert!(mlz::stream::parse_stream_header(&[]).is_err());
+    assert!(mlz::stream::parse_stream_header(b"not-a-header").is_err());
 }

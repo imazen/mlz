@@ -224,6 +224,7 @@ impl ByteCodec for crate::ext::rans::SimdRans16 {
 
 /// Composable `ByteCodec` adapter wrapping MinLZ single-block compression/decompression.
 #[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
+#[derive(Debug)]
 pub struct MinLzBlockCodec {
     encoder: crate::block::BlockEncoder,
     decoder: crate::block::BlockDecoder,
@@ -271,6 +272,7 @@ impl ByteCodec for MinLzBlockCodec {
 
 /// Parsed `MLZX` extension frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EnvelopeHeader {
     transform: TransformId,
     codec: CodecId,
