@@ -54,13 +54,33 @@ mod simd_neon_encode;
     target_feature = "simd128"
 ))]
 mod simd_wasm;
-#[cfg(all(feature = "decode-pivco", feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "decode-pivco",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 mod simd_x86_avx2;
-#[cfg(all(feature = "decode-pivco", feature = "avx512", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "decode-pivco",
+    feature = "avx512",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 mod simd_x86_avx512;
-#[cfg(all(feature = "encode-pivco", feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "encode-pivco",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 mod simd_x86_enc_avx2;
-#[cfg(all(feature = "encode-pivco", feature = "avx512", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "encode-pivco",
+    feature = "avx512",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
 mod simd_x86_enc_avx512;
 mod table;
 

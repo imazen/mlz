@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_endian = "little")
     )
 ))]
@@ -50,7 +50,7 @@ const SCRATCH_ALIGN: usize = 64;
 #[derive(Default)]
 pub struct Encoder {
     slab: Vec<u8>,
-    #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
     hscratch: Vec<u8>,
 }
 
@@ -65,20 +65,20 @@ impl core::fmt::Debug for Encoder {
 #[derive(Clone, Copy)]
 enum EncTier {
     Scalar,
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     Avx2(archmage::X64V3Token),
-    #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
     Avx512(archmage::X64V4xToken),
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
     Neon(archmage::NeonToken),
 }
 
 fn select_enc_tier() -> EncTier {
-    #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = archmage::X64V4xToken::summon() {
         return EncTier::Avx512(tok);
     }
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = archmage::X64V3Token::summon() {
         return EncTier::Avx2(tok);
     }
@@ -95,7 +95,7 @@ impl Encoder {
     pub const fn new() -> Self {
         Self {
             slab: Vec::new(),
-            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             hscratch: Vec::new(),
         }
     }
@@ -109,7 +109,7 @@ impl Encoder {
             slab.resize(n, 0);
             self.slab = slab;
         }
-        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
         if self.hscratch.is_empty() {
             let mut hscratch = Vec::new();
             hscratch
@@ -142,7 +142,7 @@ impl Encoder {
             }
             return;
         }
-        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
         if let EncTier::Avx512(tok) = select_enc_tier() {
             if self.hscratch.is_empty() {
                 let _ = self.setup();
@@ -264,11 +264,11 @@ impl Encoder {
         let enc_tier = select_enc_tier();
         let (ranks, tmp, stage) = self.scratch();
         let mx = match enc_tier {
-            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             EncTier::Avx512(tok) => {
                 super::simd_x86_enc_avx512::gather_avx512(tok, ranks, src, &t.s2r)
             }
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             EncTier::Avx2(tok) => super::simd_x86_enc_avx2::gather_avx2(tok, ranks, src, &t.s2r),
             #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
             EncTier::Neon(tok) => super::simd_neon_encode::gather_neon(tok, ranks, src, &t.s2r),
@@ -318,11 +318,11 @@ impl EncWalk<'_> {
             let tb = (n * usize::from(d)).div_ceil(8);
             let dst = &mut self.out[self.pos..self.pos + tb];
             match self.tier {
-                #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+                #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
                 EncTier::Avx512(tok) => {
                     super::simd_x86_enc_avx512::pack_avx512(tok, dst, &ranks[..n], d, r.param)
                 }
-                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
                 EncTier::Avx2(tok) => {
                     super::simd_x86_enc_avx2::pack_avx2(tok, dst, &ranks[..n], d, r.param)
                 }
@@ -338,27 +338,27 @@ impl EncWalk<'_> {
         let nb = n.div_ceil(8);
         let bm = &mut self.stage[depth * BS..];
         let nr = match (kind, self.tier) {
-            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             (KIND_BOTH, EncTier::Avx512(tok)) => {
                 super::simd_x86_enc_avx512::part_none_avx512(tok, n, ranks, bm, r.param)
             }
-            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             (KIND_LEAF_LEFT, EncTier::Avx512(tok)) => {
                 super::simd_x86_enc_avx512::part_right_avx512(tok, n, ranks, tmp, bm, r.param)
             }
-            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             (_, EncTier::Avx512(tok)) => {
                 super::simd_x86_enc_avx512::part_full_avx512(tok, n, ranks, tmp, bm, r.param)
             }
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             (KIND_BOTH, EncTier::Avx2(tok)) => {
                 super::simd_x86_enc_avx2::part_none_avx2(tok, n, ranks, bm, r.param)
             }
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             (KIND_LEAF_LEFT, EncTier::Avx2(tok)) => {
                 super::simd_x86_enc_avx2::part_right_avx2(tok, n, ranks, tmp, bm, r.param)
             }
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             (_, EncTier::Avx2(tok)) => {
                 super::simd_x86_enc_avx2::part_full_avx2(tok, n, ranks, tmp, bm, r.param)
             }

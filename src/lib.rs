@@ -55,6 +55,9 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "simd")]
+use archmage as _;
+
 #[cfg(feature = "alloc")]
 whereat::define_at_crate_info!();
 

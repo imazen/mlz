@@ -25,7 +25,7 @@ mod simd;
 mod simd_neon;
 #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
 mod simd_wasm;
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod simd_x86;
 
 use crate::error::{CoreResult, Error};

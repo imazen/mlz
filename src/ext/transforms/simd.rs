@@ -21,28 +21,28 @@
 use super::simd_neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use super::simd_wasm;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use super::simd_x86;
 
 #[cfg(not(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 use archmage as _;
 #[cfg(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_endian = "little"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 use archmage::prelude::*;
 
 pub(super) fn bss2_encode_simd(src: &[u8], lo: &mut [u8], hi: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::bss2_encode_avx512(tok, src, lo, hi);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::bss2_encode_avx2(tok, src, lo, hi);
     }
@@ -59,11 +59,11 @@ pub(super) fn bss2_encode_simd(src: &[u8], lo: &mut [u8], hi: &mut [u8]) -> usiz
 }
 
 pub(super) fn bss2_decode_simd(lo: &[u8], hi: &[u8], dst: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::bss2_decode_avx512(tok, lo, hi, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::bss2_decode_avx2(tok, lo, hi, dst);
     }
@@ -86,11 +86,11 @@ pub(super) fn bss4_encode_simd(
     b2: &mut [u8],
     b3: &mut [u8],
 ) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::bss4_encode_avx512(tok, src, b0, b1, b2, b3);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::bss4_encode_avx2(tok, src, b0, b1, b2, b3);
     }
@@ -113,11 +113,11 @@ pub(super) fn bss4_decode_simd(
     b3: &[u8],
     dst: &mut [u8],
 ) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::bss4_decode_avx512(tok, b0, b1, b2, b3, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::bss4_decode_avx2(tok, b0, b1, b2, b3, dst);
     }
@@ -134,11 +134,11 @@ pub(super) fn bss4_decode_simd(
 }
 
 pub(super) fn bss8_encode_simd(src: &[u8], planes: &mut [&mut [u8]; 8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::bss8_encode_avx512(tok, src, planes);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::bss8_encode_avx2(tok, src, planes);
     }
@@ -155,11 +155,11 @@ pub(super) fn bss8_encode_simd(src: &[u8], planes: &mut [&mut [u8]; 8]) -> usize
 }
 
 pub(super) fn bss8_decode_simd(planes: [&[u8]; 8], dst: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::bss8_decode_avx512(tok, planes, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::bss8_decode_avx2(tok, planes, dst);
     }
@@ -176,11 +176,11 @@ pub(super) fn bss8_decode_simd(planes: [&[u8]; 8], dst: &mut [u8]) -> usize {
 }
 
 pub(super) fn zsplit_bf16_simd(src: &[u8], exp: &mut [u8], sm: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::zsplit_bf16_avx512(tok, src, exp, sm);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::zsplit_bf16_avx2(tok, src, exp, sm);
     }
@@ -197,11 +197,11 @@ pub(super) fn zsplit_bf16_simd(src: &[u8], exp: &mut [u8], sm: &mut [u8]) -> usi
 }
 
 pub(super) fn zjoin_bf16_simd(exp: &[u8], sm: &[u8], dst: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::zjoin_bf16_avx512(tok, exp, sm, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::zjoin_bf16_avx2(tok, exp, sm, dst);
     }
@@ -224,11 +224,11 @@ pub(super) fn zsplit_f32_simd(
     m_mid: &mut [u8],
     m_lo: &mut [u8],
 ) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::zsplit_f32_avx512(tok, src, exp, sm_hi, m_mid, m_lo);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::zsplit_f32_avx2(tok, src, exp, sm_hi, m_mid, m_lo);
     }
@@ -251,11 +251,11 @@ pub(super) fn zjoin_f32_simd(
     m_lo: &[u8],
     dst: &mut [u8],
 ) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::zjoin_f32_avx512(tok, exp, sm_hi, m_mid, m_lo, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::zjoin_f32_avx2(tok, exp, sm_hi, m_mid, m_lo, dst);
     }
@@ -272,11 +272,11 @@ pub(super) fn zjoin_f32_simd(
 }
 
 pub(super) fn zigzag_encode_i8_simd(src: &[u8], dst: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::zigzag_encode_i8_avx512(tok, src, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::zigzag_encode_i8_avx2(tok, src, dst);
     }
@@ -293,11 +293,11 @@ pub(super) fn zigzag_encode_i8_simd(src: &[u8], dst: &mut [u8]) -> usize {
 }
 
 pub(super) fn zigzag_decode_i8_simd(src: &[u8], dst: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::zigzag_decode_i8_avx512(tok, src, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::zigzag_decode_i8_avx2(tok, src, dst);
     }
@@ -314,11 +314,11 @@ pub(super) fn zigzag_decode_i8_simd(src: &[u8], dst: &mut [u8]) -> usize {
 }
 
 pub(super) fn delta_encode_u8_simd(src: &[u8], dst: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::delta_encode_u8_avx512(tok, src, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::delta_encode_u8_avx2(tok, src, dst);
     }
@@ -335,11 +335,11 @@ pub(super) fn delta_encode_u8_simd(src: &[u8], dst: &mut [u8]) -> usize {
 }
 
 pub(super) fn delta_decode_u8_simd(src: &[u8], dst: &mut [u8]) -> usize {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", feature = "avx512"))]
     if let Some(tok) = X64V4xToken::summon() {
         return simd_x86::delta_decode_u8_avx512(tok, src, dst);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = X64V3Token::summon() {
         return simd_x86::delta_decode_u8_avx2(tok, src, dst);
     }

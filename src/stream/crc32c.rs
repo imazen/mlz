@@ -61,10 +61,10 @@ const SLICE_TABLE: [[u32; 256]; 8] = {
     table
 };
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 const STRIDE_BYTES: usize = 1024;
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 const SHIFT_TABLE: [[u32; 256]; 4] = {
     let mut table = [[0u32; 256]; 4];
     let mut k = 0;
@@ -85,7 +85,7 @@ const SHIFT_TABLE: [[u32; 256]; 4] = {
     table
 };
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
 fn shift_crc(crc: u32) -> u32 {
     SHIFT_TABLE[0][(crc & 0xff) as usize]
@@ -94,7 +94,7 @@ fn shift_crc(crc: u32) -> u32 {
         ^ SHIFT_TABLE[3][((crc >> 24) & 0xff) as usize]
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::attune(wrap, import_intrinsics)]
 fn crc32c_hw_x86_64(_t: archmage::X64V3Token, crc: u32, data: &[u8]) -> u32 {
     let mut data = data;
@@ -161,7 +161,7 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
 /// Continues an incremental Castagnoli CRC-32C calculation.
 #[inline]
 pub(crate) fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = <archmage::X64V3Token as archmage::SimdToken>::summon() {
         return crc32c_hw_x86_64(tok, crc, data);
     }

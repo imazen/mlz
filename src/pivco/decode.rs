@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_endian = "little"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
@@ -164,11 +164,11 @@ impl Decoder {
 }
 
 fn exec_ops(ops: &[Op], bufs: &mut ExecBufs<'_>) -> core::result::Result<(), usize> {
-    #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = archmage::X64V4xToken::summon() {
         return super::simd_x86_avx512::exec_avx512(tok, ops, bufs);
     }
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = archmage::X64V3Token::summon() {
         return super::simd_x86_avx2::exec_avx2(tok, ops, bufs);
     }

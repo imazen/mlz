@@ -817,12 +817,12 @@ fn decode_order0_16_chunk(
     wp: &mut usize,
     dst: &mut [u8],
 ) {
-    #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = <archmage::X64V4Token as archmage::SimdToken>::summon() {
         decode_order0_avx512(tok, lut, states, words, wp, dst);
         return;
     }
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = <archmage::X64V3Token as archmage::SimdToken>::summon() {
         decode_order0_avx2(tok, lut, states, words, wp, dst);
         return;
@@ -864,7 +864,7 @@ fn decode_order0_scalar(
     }
 }
 
-#[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+#[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::attune(wrap, import_intrinsics)]
 fn decode_order0_avx512(
     _t: archmage::X64V4Token,
@@ -905,7 +905,7 @@ fn decode_order0_avx512(
     _mm512_storeu_si512(states, x);
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 static EXPAND8_AVX2: [[u8; 16]; 256] = {
     let mut table = [[0x80u8; 16]; 256];
     let mut mask = 0usize;
@@ -925,7 +925,7 @@ static EXPAND8_AVX2: [[u8; 16]; 256] = {
     table
 };
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::attune(wrap, import_intrinsics)]
 fn decode_order0_avx2(
     _t: archmage::X64V3Token,

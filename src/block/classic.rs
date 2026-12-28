@@ -85,7 +85,7 @@ pub(crate) fn decode_classic(
     src: &[u8],
     stop: Option<&dyn Stop>,
 ) -> CoreResult<()> {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(tok) = <archmage::X64V3Token as archmage::SimdToken>::summon() {
         return match stop {
             Some(s) => decode_classic_v3::<true>(tok, dst, src, Some(s)),
@@ -98,7 +98,7 @@ pub(crate) fn decode_classic(
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[archmage::attune(wrap)]
 fn decode_classic_v3<const CANCEL: bool>(
     _t: archmage::X64V3Token,

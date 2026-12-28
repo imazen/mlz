@@ -18,9 +18,9 @@
 
 //! MinLZ v1.1 SIMD chunk stats & execution dispatcher across AVX-512, AVX2, NEON, WASM128, and scalar.
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod avx2;
-#[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+#[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
 mod avx512;
 #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
 mod neon;
@@ -33,7 +33,7 @@ pub(super) use crate::varint::{MAX_LEN, OFF_TAB};
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_endian = "little"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
@@ -45,7 +45,7 @@ pub(super) fn cold_hint() {}
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_endian = "little"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
@@ -55,7 +55,7 @@ use archmage::SimdToken;
 #[cfg(all(
     feature = "simd",
     any(
-        target_arch = "x86_64",
+        all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_endian = "little"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
@@ -105,9 +105,9 @@ pub(super) static PERM_TAB_NEON: PermTabNeon = {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Tier {
     Portable,
-    #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
     Avx512(archmage::X64V4xToken),
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     Avx2(archmage::X64V3Token),
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
     Neon(archmage::NeonToken),
@@ -117,11 +117,11 @@ pub(super) enum Tier {
 
 impl Tier {
     pub(super) fn best() -> Self {
-        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
         if let Some(tok) = archmage::X64V4xToken::summon() {
             return Tier::Avx512(tok);
         }
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         if let Some(tok) = archmage::X64V3Token::summon() {
             return Tier::Avx2(tok);
         }
@@ -145,7 +145,7 @@ impl Tier {
         st: &mut [usize; 4],
     ) {
         match self {
-            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             Tier::Avx512(tok) => {
                 use avx512::{ESC_BRANCH, ESC_NONE, ESC_WIDE, exec_v4x};
                 let many_esc = c.n_esc * 8 >= c.n_tok;
@@ -170,7 +170,7 @@ impl Tier {
                     ),
                 }
             }
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             Tier::Avx2(tok) => match (c.delta, c.n_esc == 0) {
                 (true, true) => avx2::exec_batch_avx2::<true, false, true>(
                     tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
@@ -230,7 +230,7 @@ impl Tier {
         #[cfg(all(
             feature = "simd",
             any(
-                target_arch = "x86_64",
+                all(target_arch = "x86_64", target_feature = "sse2"),
                 all(target_arch = "aarch64", target_endian = "little"),
                 all(target_arch = "wasm32", target_feature = "simd128")
             )
@@ -244,7 +244,7 @@ impl Tier {
             cur[3],
         );
         match self {
-            #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             Tier::Avx512(tok) => {
                 use avx512::{ESC_BRANCH, ESC_NONE, ESC_WIDE, exec_v4x};
                 let many_esc = c.n_esc * 8 >= c.n_tok;
@@ -269,7 +269,7 @@ impl Tier {
                     ),
                 }
             }
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             Tier::Avx2(tok) => match (c.delta, c.n_esc == 0) {
                 (true, true) => avx2::exec_batch_avx2::<true, true, true>(
                     tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
@@ -342,12 +342,12 @@ const HI: u64 = 0x8080808080808080;
 
 pub(super) fn tok_stats(tier: Tier, tok: &[u8]) -> (usize, usize, usize, usize, bool) {
     match tier {
-        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
         Tier::Avx512(t) if !tok.is_empty() => {
             let (out, lit2, rep, esc4, ok) = avx512::tok_stats_v4x(t, tok);
             return (out, lit2 >> 1, tok.len() - rep, esc4 >> 2, ok);
         }
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         Tier::Avx2(t) if tok.len() >= 32 => {
             let n = tok.len() & !31;
             let (mut out, mut n_lit, mut n_rep, mut n_esc, ok) = avx2::tok_stats_avx2(t, &tok[..n]);
@@ -416,9 +416,9 @@ pub(super) fn tok_stats(tier: Tier, tok: &[u8]) -> (usize, usize, usize, usize, 
 
 pub(super) fn ll_stats(tier: Tier, ll: &[u8]) -> (usize, usize, bool) {
     match tier {
-        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
         Tier::Avx512(t) if !ll.is_empty() => return avx512::ll_stats_v4x(t, ll),
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         Tier::Avx2(t) if ll.len() >= 32 => {
             let n = ll.len() & !31;
             let (mut sum, mut n_esc, ok) = avx2::ll_stats_avx2(t, &ll[..n]);
@@ -493,12 +493,12 @@ pub(super) fn ll_stats(tier: Tier, ll: &[u8]) -> (usize, usize, bool) {
 
 pub(super) fn off_stats(tier: Tier, offc: &[u8]) -> (usize, bool) {
     match tier {
-        #[cfg(all(feature = "avx512", target_arch = "x86_64"))]
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
         Tier::Avx512(t) if !offc.is_empty() => {
             let (sum, zeros, ok) = avx512::off_stats_v4x(t, offc);
             return (sum + zeros - offc.len(), ok);
         }
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         Tier::Avx2(t) if offc.len() >= 32 => {
             let n = offc.len() & !31;
             let (mut bits, ok) = avx2::off_stats_avx2(t, &offc[..n]);
