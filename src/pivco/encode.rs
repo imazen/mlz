@@ -251,18 +251,35 @@ impl Encoder {
         Ok(out)
     }
 
-    /// Encodes `src` (`1..=65,535` bytes) into exact-sized `dst`.
+    /// Encodes `src` (`1..=65,535` bytes) into caller-provided `dst`, returning the number of
+    /// bytes written.
+    ///
+    /// Returns [`Error::InsufficientSpace`] without panicking if `dst` is smaller than the
+    /// encoded block size.
     pub fn encode_into(
         &mut self,
         src: &[u8],
         table: &Table,
         dst: &mut [u8],
         pulse: Option<&dyn Pulse>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         if let Some(p) = pulse {
             p.check().map_err(|r| at!(Error::Stopped(r)))?;
         }
-        self.encode_raw(dst, src, table).map_err(|e| at!(e))
+        let mut hist = [0u64; 256];
+        self.histogram(&mut hist, src);
+        let needed = table
+            .block_size(&hist)
+            .ok_or_else(|| at!(Error::InvalidConfig("pivco: symbol missing from table")))?;
+        if dst.len() < needed {
+            return Err(at!(Error::InsufficientSpace {
+                needed,
+                available: dst.len(),
+            }));
+        }
+        self.encode_raw(&mut dst[..needed], src, table)
+            .map_err(|e| at!(e))?;
+        Ok(needed)
     }
 
     /// Fast crate-internal encode path used by MinLZ v1.1 SIMD block encoding.

@@ -266,6 +266,27 @@ fn block_encode_into_and_limit_checks() {
     let err = big_check.decode_to_vec(&dst[..n], None).unwrap_err();
     assert!(matches!(*err.error(), Error::BlockSizeLimitExceeded { .. }));
     assert!(max_encoded_block_len(MAX_BLOCK_SIZE + 1).is_none());
+
+    // Standalone pivco::Encoder::encode_into must return InsufficientSpace (never panic)
+    // on undersized buffers and return the exact bytes written on oversized buffers.
+    let mut hist = [0u64; 256];
+    for &b in &src {
+        hist[usize::from(b)] += 1;
+    }
+    let mut lens = [0u8; 256];
+    mlz::pivco::build_lengths(&hist, &mut lens);
+    let tbl = mlz::pivco::Table::from_lengths(&lens).unwrap();
+    let mut penc = mlz::pivco::Encoder::new();
+    let mut empty = [];
+    let err = penc.encode_into(&src, &tbl, &mut empty, None).unwrap_err();
+    assert!(matches!(*err.error(), Error::InsufficientSpace { .. }));
+    let mut pbuf = vec![0u8; src.len() + 256];
+    let pn = penc.encode_into(&src, &tbl, &mut pbuf, None).unwrap();
+    let mut pdst = vec![0u8; src.len()];
+    mlz::pivco::Decoder::new()
+        .decode_into(&pbuf[..pn], &mut pdst, &tbl, None)
+        .unwrap();
+    assert_eq!(pdst, src);
 }
 
 #[test]
