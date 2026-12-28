@@ -1,4 +1,5 @@
 // Copyright 2026 MinIO Inc.
+// Copyright 2026 Imazen
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,6 +12,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), reusable caller-owned
+// tables, `no_std + alloc`, and cooperative cancellation (`const CANCEL: bool`).
 
 //! The parser of LevelFastestSIMD, a port of `(*simdEncoder).encodeBlockGo` and
 //! `encodeBlockGo64K` of Go's `encode_l1.go`.
@@ -87,8 +91,8 @@ impl<'a> Encoder<'a> {
 
     /// The body of encode_block and encode_block_64k, which differ only in their tables.
     ///
-    /// Its loads are unchecked, as Go's: src has more than MIN_SAVING bytes, s and the entries
-    /// of the zeroed table stay at most s_limit, and candidates and repeat sources are below s.
+    /// Bounds invariant: `src` has more than `MIN_SAVING` bytes, `s` and the entries of the
+    /// zeroed table stay at most `s_limit`, and candidates and repeat sources stay below `s`.
     // Not inlined, see parse_fast.
     #[inline(never)]
     fn parse_block<E: Entry, const N: usize, const EXACT_LEN: usize, F, const CANCEL: bool>(
@@ -113,7 +117,7 @@ impl<'a> Encoder<'a> {
         let s_limit = len - INPUT_MARGIN;
         let mut next_emit = 0;
         let mut s = 1;
-        // SAFETY: src.len() > MIN_SAVING.
+        // Invariant: src.len() > MIN_SAVING.
         let mut cv = load64_exact(src, s);
         let mut repeat = 1;
         let mut next_cancel = INPUT_CANCEL_STEP;
@@ -140,7 +144,7 @@ impl<'a> Encoder<'a> {
                 if (cv >> (CHECK_REP * 8)) as u32 == rep32 {
                     let mut base = s + CHECK_REP;
                     let i = base - repeat;
-                    // SAFETY: i < base <= s + 1.
+                    // Invariant: i < base <= s + 1.
                     base -= match_back(src, base, i, i.min(base - next_emit));
                     let candidate = s - repeat + 4 + CHECK_REP;
                     s = extend_match_checked::<CANCEL, _, _>(
@@ -164,17 +168,17 @@ impl<'a> Encoder<'a> {
                     if s >= s_limit {
                         break 'outer;
                     }
-                    // SAFETY: s < s_limit.
+                    // Invariant: s < s_limit.
                     cv = load64_exact(src, s);
                     continue;
                 }
 
-                // SAFETY: the table holds 0 or positions below s_limit.
+                // Invariant: the table holds 0 or positions below s_limit.
                 if cv as u32 == load32_candidate(src, candidate) {
                     break;
                 }
                 candidate = table[hash2].get();
-                // SAFETY: as candidate.
+                // Invariant: as candidate.
                 if (cv >> 8) as u32 == load32_candidate(src, candidate2) {
                     table[hash2] = E::new(s + 2);
                     candidate = candidate2;
@@ -182,17 +186,17 @@ impl<'a> Encoder<'a> {
                     break;
                 }
                 table[hash2] = E::new(s + 2);
-                // SAFETY: as above.
+                // Invariant: as above.
                 if (cv >> 16) as u32 == load32_candidate(src, candidate) {
                     s += 2;
                     break;
                 }
-                // SAFETY: next_s <= s_limit.
+                // Invariant: next_s <= s_limit.
                 cv = load64_exact(src, next_s);
                 s = next_s;
             }
 
-            // SAFETY: candidate < s.
+            // Invariant: candidate < s.
             let n = match_back(src, s, candidate, candidate.min(s - next_emit));
             (candidate, s) = (candidate - n, s - n);
             let mut base = s;
@@ -222,7 +226,7 @@ impl<'a> Encoder<'a> {
                 if s >= s_limit {
                     break 'outer;
                 }
-                // SAFETY: 4 < s < s_limit after a match; the table as above.
+                // Invariant: 4 < s < s_limit after a match; the table as above.
                 let mut x = load64_exact(src, s - 2);
                 let m2_hash = hash6(x, table_bits) as usize;
                 x >>= 16;

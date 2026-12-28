@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Wire-exact MinLZ v1.1/v1.2 block decoders and encoders.
+//! Wire-exact MinLZ v1.1 block decoders and encoders.
 //!
 //! - `ClassicDecoder` (`decode-classic`): zero-allocation `core`-only (`no_alloc`) decoder
 //!   for Literal and Classic MinLZ blocks.

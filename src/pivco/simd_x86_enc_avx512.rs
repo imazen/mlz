@@ -1,5 +1,6 @@
 // Copyright 2026 MinIO Inc.
 // Copyright 2026 Imazen
+// Copyright (c) 2026 Harold Aptroot (AVX-512 byte histogram, MIT License — see LICENSE-histogram)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -743,7 +744,8 @@ pub(crate) fn pack_avx512(t: X64V4xToken, dst: &mut [u8], ranks: &[u8], d: u8, b
 //
 // Unlike upstream this walks unaligned rows and pads only the final partial row with
 // zeroes, subtracting that padding from symbol zero at the end. The resulting counts are
-// identical, while the safe implementation avoids upstream's raw-pointer alignment games.
+// identical, while the safe implementation uses unaligned slice loads instead of aligned
+// pointer arithmetic.
 
 const HIST_BIN_SIZE: usize = 16 << 10;
 const HIST_BIN_LIMIT: usize = HIST_BIN_SIZE - 64;

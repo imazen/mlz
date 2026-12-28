@@ -14,7 +14,7 @@
 
 //! Composable `ByteCodec` trait and self-describing `MLZX` extension envelope.
 //!
-//! Strictly opt-in (`ext-envelope`) and completely separate from wire-exact MinLZ v1.1/v1.2
+//! Strictly opt-in (`ext-envelope`) and completely separate from wire-exact MinLZ v1.1
 //! blocks and `.mz` streams.
 //!
 //! Wire format (`MLZX` v1):

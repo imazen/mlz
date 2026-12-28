@@ -1,4 +1,5 @@
 // Copyright 2026 MinIO Inc.
+// Copyright 2026 Imazen
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,6 +12,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), `no_std + alloc`,
+// fallible allocations, `SimdOptions` decode-speed tuning, and cooperative cancellation.
 
 //! The SIMD block encoder, a port of Go's `encode-simd.go`. The parsers (`parse_*.rs`) emit
 //! operations, which are coded a chunk at a time, then [`Encoder::finish`] codes the literals and
@@ -42,7 +46,7 @@ pub(crate) const LEVEL_DELTA: i32 = 256;
 /// The chunk limit value of the header flags.
 const CHUNK_LIMIT: u8 = 5;
 pub(super) const CHUNK_OPS: usize = 1024 << CHUNK_LIMIT;
-/// Smaller chunk size (`16,384` ops, matching `minio/minlz#154`) for tighter L1/L2 locality.
+/// Smaller chunk size (`16,384` ops instead of `32,768`) for tighter L1/L2 locality.
 const SMALL_CHUNK_OPS: usize = 1024 << (CHUNK_LIMIT - 1);
 /// A power of 2 that holds the raw offset bits of a chunk, at most 20 per operation.
 const RAW_SIZE: usize = 1 << 17;
@@ -108,13 +112,13 @@ pub(crate) struct Knobs {
     /// Reshapes PivCo code lengths with [`pivco::Shaper`] (`PIVCO_EFFORT_FASTER_DECOMPRESS`) to
     /// trade <=1.5% coded bits for >=10% modeled PivCo decode-time reduction. Wire-exact.
     pub(crate) shape_tables: bool,
-    /// Emits SIMD chunks of at most `16,384` ops instead of `32,768` (`minio/minlz#154`).
+    /// Emits SIMD chunks of at most `16,384` ops instead of `32,768` for tighter L1/L2 locality.
     pub(crate) small_chunks: bool,
     /// Emits a pure PivCo-Huffman literals-only SIMD block with zero LZ77 operations
-    /// (`minio/minlz#145`, wire-exact MinLZ v1.1).
+    /// (wire-exact MinLZ v1.1).
     pub(crate) literals_only: bool,
-    /// Operation cost penalty step `0..=4` (`0/4/8/16/32` bits) for `SmallestSimd`
-    /// (`minio/minlz#145`). Step `2` trades ~0.1–0.3% size for +28–39% decode speed on photos.
+    /// Operation cost penalty step `0..=4` (`0/4/8/16/32` bits) for `SmallestSimd`.
+    /// Step `2` trades ~0.1–0.3% size for +28–39% decode speed on photos.
     pub(crate) op_cost: u8,
 }
 
@@ -458,8 +462,8 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// parse codes the operations of src, which must have more than MIN_SAVING bytes: the
-    /// parsers' loads are unchecked.
+    /// `parse` codes the operations of `src`, which must have more than `MIN_SAVING` bytes so
+    /// the parsers' bounds invariants hold.
     pub(crate) fn parse<F, const CANCEL: bool>(
         &mut self,
         src: &'a [u8],

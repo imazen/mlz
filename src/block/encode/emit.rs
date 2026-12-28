@@ -1,4 +1,5 @@
 // Copyright 2026 MinIO Inc.
+// Copyright 2026 Imazen
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,6 +12,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`) translation and `no_std`
+// adaptation for `mlz`.
 
 //! Encode primitives: literal, repeat, copy1/2/3, fused copy2/3.
 //!

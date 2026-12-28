@@ -1,18 +1,18 @@
 # mlz
 
-**Pure safe-Rust** (`no_std`, Rust edition 2024, MSRV `1.89`, Apache-2.0) implementation of the **MinLZ specification v1.1** block format (all levels `-1..=9` + delta literals), framed `.mz` streams (CRC-32C, XXH3-64, seek index, `StreamReadSeeker`, padding, user chunks, and multi-threaded encode/decode), and standalone PivCo-Huffman blocks.
+**Pure safe-Rust** (`no_std`, Rust edition 2024, MSRV `1.89`, `Apache-2.0 AND MIT`) implementation of the **MinLZ specification v1.1** block format (all levels `-1..=9` + delta literals), framed `.mz` streams (CRC-32C, XXH3-64, seek index, `StreamReadSeeker`, padding, user chunks, and multi-threaded encode/decode), and standalone PivCo-Huffman blocks.
 
 > **Specification status:** This crate implements **MinLZ specification v1.1** (verified for 2-way wire and seek parity against `minio/minlz` `v1.3.3`). Future specification versions — including MinLZ v1.2 dictionaries — are planned once finalized; as of December 2026, the dictionary specification remains unreleased upstream and is still under active revision.
 
 - **Pure safe-Rust** with runtime-dispatched AVX2, opt-in AVX-512, NEON, and WASM128 kernels.
-- **Standalone 16-stream SIMD PivCo-Huffman (`mlz::pivco`):** first-class order-0 entropy coder (`Table`, `Encoder`, `Decoder`, `Shaper`) usable independently of LZ77 for columnar data, float exponents, and custom containers — `no_std`, zero steady-state allocations, with opt-in AVX-512 histogram & decode.
+- **Standalone SIMD pivoted-coding Huffman (`mlz::pivco`):** first-class 16-/64-lane SIMD PivCo-Huffman order-0 entropy coder (`Table`, `Encoder`, `Decoder`, `Shaper`) usable independently of LZ77 for columnar data, float exponents, and custom containers — `no_std`, zero steady-state allocations, with opt-in AVX-512 histogram & decode.
 - **Standard-wire decode-speed tuning (`SimdOptions`):** `op_cost`, `shape_tables`, `small_chunks`, `tight_chunk_limit`, `delta_literals`, and `literals_only` let you trade a fraction of a percent of size for significantly faster decode while emitting 100% standard MinLZ v1.1 wire blocks.
 - **Compression-bomb & DoS hardened:** mandatory output caps, optional expansion-ratio limits, zero-allocation structural pre-validation before allocating output or scratch, fallible allocations everywhere, and bounded skippable/empty-stream budgets.
 - **Granular Cargo features & tiny WASM footprint:** `core`-only zero-`alloc` `ClassicDecoder` compiles to ~4.1 KiB (`wasm-opt -Oz`, ~1.7 KiB Brotli); separate concrete decoders (`ClassicDecoder`, `SimdBlockDecoder`, `pivco::Decoder`) let LTO tree-shake unused paths even under workspace feature unification.
 - **Cooperative cancellation:** `enough::Stop` on the `core`-only layer and `how_far::Pulse` on the `alloc` layer.
 - **Strictly separated extensions (off by default):** 4-ISA SIMD reversible 1D byte/numeric transforms (`ext-transforms`, `core`-only), 4-stream flat rANS (`ext-rans-flat`), 16-lane interleaved SIMD rANS (`ext-rans-simd`), and self-describing `MLZX` envelopes (`ext-envelope`).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full Cargo feature matrix, wire layout, and measured WASM32 codegen sizes.
+See [docs/ARCHITECTURE.md](https://github.com/imazen/mlz/blob/main/docs/ARCHITECTURE.md) for the full Cargo feature matrix, wire layout, and measured WASM32 codegen sizes.
 
 ## Quick start
 
@@ -39,7 +39,7 @@ assert_eq!(out, data);
 
 ### Standalone PivCo-Huffman (`mlz::pivco`)
 
-Use the 16-stream SIMD Huffman backend directly without LZ77 (`default-features = false, features = ["encode-pivco", "decode-pivco", "simd"]`), optionally reshaping code lengths with `pivco::Shaper` for faster decoding:
+Use the 16-/64-lane SIMD pivoted-coding Huffman backend directly without LZ77 (`default-features = false, features = ["encode-pivco", "decode-pivco", "simd"]`), optionally reshaping code lengths with `pivco::Shaper` for faster decoding:
 
 ```rust
 use mlz::pivco;
@@ -130,11 +130,11 @@ Default features: `std`, `decode`, `encode`, `stream`, `simd`.
 
 ## License & attribution
 
-Licensed under the **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
+Licensed under **`Apache-2.0 AND MIT`**: the crate is licensed under the **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)), and the opt-in AVX-512 byte histogram kernel is licensed under the **MIT License** ([LICENSE-histogram](LICENSE-histogram)).
 
 See [NOTICE](NOTICE) and [LICENSE-histogram](LICENSE-histogram) for upstream attributions:
 
-- MinLZ v1.1 wire format and safe-Rust translation derived from MinIO's `minlz` / `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
+- MinLZ v1.1 wire format and Pure safe-Rust translation derived from MinIO's `minlz` / `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
 - PivCo-Huffman block format by Marcin Zukowski (Apache-2.0).
 - Opt-in AVX-512 byte histogram kernel derived from Harold Aptroot's AVX-512 histogram (Copyright 2026 Harold Aptroot, MIT License — [LICENSE-histogram](LICENSE-histogram)).
 

@@ -1,4 +1,5 @@
 // Copyright 2026 MinIO Inc.
+// Copyright 2026 Imazen
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,6 +12,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), reusable caller-owned
+// tables, `no_std + alloc`, and cooperative cancellation (`const CANCEL: bool`).
 
 //! The parser of LevelSuperFastSIMD, a port of `(*simdEncoder).encodeFastBlockGo` and
 //! `encodeFastBlockGo64K` of Go's `encode_l0.go`.
@@ -70,8 +74,8 @@ impl<'a> Encoder<'a> {
 
     /// The body of encode_fast_block and encode_fast_block_64k, which differ only in their tables.
     ///
-    /// Its loads are unchecked, as Go's: src has more than MIN_SAVING bytes, s and the entries
-    /// of the zeroed table stay at most s_limit, and candidates and repeat sources are below s.
+    /// Bounds invariant: `src` has more than `MIN_SAVING` bytes, `s` and the entries of the
+    /// zeroed table stay at most `s_limit`, and candidates and repeat sources stay below `s`.
     // Not inlined into the callers, whose unwinding drops the table: a function with a landing
     // pad keeps a frame pointer on Windows, a register the loop needs.
     #[inline(never)]
@@ -128,7 +132,7 @@ impl<'a> Encoder<'a> {
                 if cv1 as u32 == rep32 {
                     let mut base = s + CHECK_REP;
                     let i = base - repeat;
-                    // SAFETY: i < base <= s + 1.
+                    // Invariant: i < base <= s + 1.
                     base -= match_back(src, base, i, i.min(base - next_emit));
                     let candidate = s - repeat + 4 + CHECK_REP;
                     s = extend_match_checked::<CANCEL, _, _>(
@@ -155,12 +159,12 @@ impl<'a> Encoder<'a> {
                     continue;
                 }
 
-                // SAFETY: the table holds 0 or positions below s_limit.
+                // Invariant: the table holds 0 or positions below s_limit.
                 if cv == load64_candidate(src, candidate) {
                     break;
                 }
                 candidate = table[hash2].get();
-                // SAFETY: as candidate.
+                // Invariant: as candidate.
                 if cv1 == load64_candidate(src, candidate2) {
                     table[hash2] = E::new(s + 2);
                     candidate = candidate2;
@@ -168,7 +172,7 @@ impl<'a> Encoder<'a> {
                     break;
                 }
                 table[hash2] = E::new(s + 2);
-                // SAFETY: as above.
+                // Invariant: as above.
                 if cv2 == load64_candidate(src, candidate) {
                     s += 2;
                     break;

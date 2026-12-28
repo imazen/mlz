@@ -45,7 +45,7 @@ pub type CoreResult<T> = core::result::Result<T, Error>;
 #[cfg(feature = "alloc")]
 pub type Result<T> = core::result::Result<T, whereat::At<Error>>;
 
-/// Block format identified by a MinLZ v1.1/v1.2 block header.
+/// Block format identified by a MinLZ v1.1 block header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BlockFormat {
@@ -451,7 +451,7 @@ impl ResourceEstimate {
     }
 }
 
-/// Parsed MinLZ v1.1/v1.2 block header.
+/// Parsed MinLZ v1.1 block header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct BlockHeader {
@@ -510,7 +510,7 @@ impl BlockHeader {
     }
 }
 
-/// Parses the MinLZ v1.1/v1.2 block header without allocating or decoding the payload.
+/// Parses the MinLZ v1.1 block header without allocating or decoding the payload.
 ///
 /// Works in `core`-only `no_std` builds with zero heap allocation.
 pub fn parse_block_header(src: &[u8]) -> CoreResult<BlockHeader> {

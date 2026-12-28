@@ -1,4 +1,5 @@
 // Copyright 2026 MinIO Inc.
+// Copyright 2026 Imazen
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,6 +12,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), reusable caller-owned
+// tables, `no_std + alloc`, and cooperative cancellation (`const CANCEL: bool`).
 
 //! L1 / Fastest encoder.
 //!
@@ -90,7 +94,7 @@ where
     let dst_limit = len - (len >> 5) - 6;
     let mut next_emit: usize = 0;
     let mut s: usize = 1;
-    // SAFETY: s + 8 = 9 ≤ src.len() (caller ensures src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16).
+    // Invariant: s + 8 = 9 ≤ src.len() (caller ensures src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16).
     let mut cv = load64_exact(src, s);
     let mut repeat: usize = 1;
     let mut d: usize = 0;
@@ -154,7 +158,7 @@ where
                     if s >= s_limit {
                         break 'outer;
                     }
-                    // SAFETY: s ≤ s_limit ⇒ s + 8 ≤ src.len().
+                    // Invariant: s ≤ s_limit ⇒ s + 8 ≤ src.len().
                     cv = load64_exact(src, s);
                     continue;
                 }
@@ -198,7 +202,7 @@ where
                 s += 2;
                 break;
             }
-            // SAFETY: next_s ≤ s_limit ⇒ next_s + 8 ≤ src.len().
+            // Invariant: next_s ≤ s_limit ⇒ next_s + 8 ≤ src.len().
             cv = load64_exact(src, next_s);
             s = next_s;
         }
@@ -243,7 +247,7 @@ where
             if s >= s_limit {
                 break 'outer;
             }
-            // SAFETY: s ≥ 5 (post-main-emit), s + 6 ≤ s_limit + 6 ≤ src.len().
+            // Invariant: s ≥ 5 (post-main-emit), s + 6 ≤ s_limit + 6 ≤ src.len().
             let x = load64_exact(src, s - 2);
             if d > dst_limit {
                 return Ok(0);
@@ -254,7 +258,7 @@ where
             let cand = table[curr_hash] as usize;
             table[m2_hash] = (s - 2) as u32;
             table[curr_hash] = s as u32;
-            // SAFETY: cand was a previously recorded `s` value (< current s)
+            // Invariant: cand was a previously recorded `s` value (< current s)
             // or 0; cand + 4 ≤ src.len().
             if EXACT_LEN != 0 {
                 assert!(cand + 9 <= EXACT_LEN);
@@ -262,7 +266,7 @@ where
             if s.saturating_sub(cand) > MAX_COPY3_OFFSET
                 || (x_top as u32) != load32_exact(src, cand)
             {
-                // SAFETY: s < s_limit ⇒ s + 1 + 8 ≤ src.len().
+                // Invariant: s < s_limit ⇒ s + 1 + 8 ≤ src.len().
                 cv = load64_exact(src, s + 1);
                 s += 1;
                 break;
@@ -318,7 +322,7 @@ fn encode_block_64k<const TABLE_SIZE: usize>(
     let dst_limit = src.len() - (src.len() >> 5) - 6;
     let mut next_emit: usize = 0;
     let mut s: usize = 1;
-    // SAFETY: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16 ⇒ s + 8 ≤ src.len().
+    // Invariant: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16 ⇒ s + 8 ≤ src.len().
     let mut cv = load64_exact(src, s);
     let mut repeat: usize = 1;
     let mut d: usize = 0;

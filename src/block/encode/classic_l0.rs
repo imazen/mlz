@@ -1,4 +1,5 @@
 // Copyright 2026 MinIO Inc.
+// Copyright 2026 Imazen
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -11,6 +12,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), reusable caller-owned
+// tables, `no_std + alloc`, and cooperative cancellation (`const CANCEL: bool`).
 
 //! L0 / SuperFast encoder.
 //!
@@ -208,7 +212,7 @@ where
             candidate = table[curr_hash] as usize;
             table[m2_hash] = (s - 2) as u32;
             table[curr_hash] = s as u32;
-            // SAFETY: the table holds 0 or positions below s.
+            // Invariant: the table holds 0 or positions below s.
             if s - candidate > MAX_COPY3_OFFSET || x != load64_candidate(src, candidate) {
                 s += 1;
                 break;
@@ -358,7 +362,7 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8], table: &mut [u16; 1 << 12]) -> u
             candidate = table[curr_hash] as usize;
             table[m2_hash] = (s - 2) as u16;
             table[curr_hash] = s as u16;
-            // SAFETY: the table holds 0 or positions below s.
+            // Invariant: the table holds 0 or positions below s.
             if x != load64_candidate(src, candidate) {
                 s += 1;
                 break;

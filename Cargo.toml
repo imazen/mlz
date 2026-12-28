@@ -3,8 +3,8 @@ name = "mlz"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Pure safe-Rust MinLZ v1.1/v1.2 compression and decompression with granular feature gates and composable extensions"
-license = "Apache-2.0"
+description = "Pure safe-Rust MinLZ v1.1 compression and decompression with granular feature gates and composable extensions"
+license = "Apache-2.0 AND MIT"
 repository = "https://github.com/imazen/mlz"
 documentation = "https://docs.rs/mlz"
 categories = ["compression", "no-std"]
@@ -68,19 +68,19 @@ decode = ["decode-classic", "decode-simd"]
 ## Encode standalone PivCo-Huffman PH blocks + PivCo Shaper table optimization. Implies `alloc`.
 encode-pivco = ["alloc"]
 
-## Encode Classic MinLZ blocks (`SuperFast` -1, `Fastest` 1). Implies `alloc`.
+## Encode Classic MinLZ blocks (`SuperFast` -1, `Uncompressed` 0, `Fastest` 1, `Balanced` 2, `Smallest` 3). Implies `alloc`.
 encode-classic = ["alloc"]
 
-## Encode MinLZ v1.1 SIMD blocks (`SuperFastSimd`, `FastestSimd`, `SmallestSimd` + tuning knobs).
+## Encode MinLZ v1.1 SIMD blocks (`SuperFastSimd` 4, `FastestSimd` 5, `BalancedSimd` 6, `SmallestSimd` 7 + `SimdOptions` incl. `delta_literals`).
 encode-simd = ["encode-pivco"]
 
-## Encode `UltraSimd` (Level 9, binary-tree + forward DP optimal parser).
+## Encode optimal binary-tree + forward-DP levels (`Ultra` 8, `UltraSimd` 9).
 encode-ultra = ["encode-simd"]
 
 ## Convenience umbrella: all MinLZ v1.1 + PivCo encoders.
 encode = ["encode-classic", "encode-simd", "encode-ultra"]
 
-## Wire-exact MinLZ v1.1/v1.2 framed `.mz` stream reader/writer (CRC-32C + XXH3-64 + EOF + Index).
+## Wire-exact MinLZ v1.1 framed `.mz` stream reader/writer (CRC-32C + XXH3-64 + EOF + Index).
 stream = ["alloc", "dep:zenhash"]
 
 ## Safe SIMD kernels via `archmage`: AVX2 (V3), NEON, WASM128.

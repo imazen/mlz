@@ -62,7 +62,7 @@ Default features: `default = ["std", "decode", "encode", "stream", "simd"]`.
 
 ```mermaid
 flowchart TB
-    subgraph Core["Standard Wire-Exact MinLZ v1.1/v1.2"]
+    subgraph Core["Standard Wire-Exact MinLZ v1.1"]
         Pivco["mlz::pivco\nStandalone PivCo PH blocks"]
         Block["mlz::block\nLiteral / Classic / SIMD blocks (0x00...)"]
         Stream["mlz::stream\nFramed .mz stream (0xff 'MinLz', CRC-32C, XXH3-64, EOF, 0x40 Index)"]
@@ -93,7 +93,7 @@ src/
 ├── pivco/                      # [decode-pivco / encode-pivco]
 │   ├── mod.rs, table.rs, decode.rs, scalar.rs
 │   ├── simd_x86_avx2.rs, simd_x86_avx512.rs, simd_neon.rs, simd_wasm.rs
-│   └── huffman.rs, joint.rs, encode.rs, simd_x86_enc_avx2.rs, simd_x86_enc_avx512.rs, simd_neon_enc.rs
+│   └── huffman.rs, joint.rs, encode.rs, simd_x86_enc_avx2.rs, simd_x86_enc_avx512.rs, simd_neon_encode.rs
 ├── block/                      # [decode-classic / decode-simd / encode-*]
 │   ├── mod.rs, classic.rs, simd_decode.rs
 │   ├── simd_exec/{mod.rs, avx2.rs, avx512.rs, neon.rs, wasm.rs}
@@ -130,9 +130,9 @@ Measured on `wasm32-unknown-unknown` `cdylib` (`opt-level = "z"`, `lto = "fat"`,
 
 ## 6. Licensing & Attribution
 
-`mlz` is licensed under the **Apache License, Version 2.0** (`LICENSE-APACHE`).
+`mlz` is licensed under **`Apache-2.0 AND MIT`**: the crate is licensed under the **Apache License, Version 2.0** (`LICENSE-APACHE`), and the opt-in AVX-512 byte histogram kernel is licensed under the **MIT License** (`LICENSE-histogram`).
 See `NOTICE` and `LICENSE-histogram` for required upstream attributions:
-- MinLZ v1.1 block format and safe Rust translation of MinIO `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
+- MinLZ v1.1 block format and Pure safe-Rust translation derived from MinIO `minlz` / `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
 - PivCo-Huffman block format by Marcin Zukowski (Apache-2.0).
 - AVX-512 byte histogram kernel derived from Harold Aptroot's AVX-512 histogram (Copyright 2026 Harold Aptroot, MIT License — `LICENSE-histogram`).
-- Imazen safe-Rust rewrite, `archmage` SIMD integration, DoS/compression-bomb hardening, stream framing, and `mlz::ext` extensions (Copyright 2026 Imazen, Apache-2.0).
+- Imazen Pure safe-Rust rewrite, `archmage` SIMD integration, DoS/compression-bomb hardening, stream framing, and `mlz::ext` extensions (Copyright 2026 Imazen, Apache-2.0).

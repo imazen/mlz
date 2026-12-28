@@ -16,7 +16,7 @@
 // Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), `no_std + alloc`,
 // fallible allocations, `whereat` error traces, checked arithmetic.
 
-//! MinLZ `0x40` Seek Index parser and builder (SPEC v1.2 §4.12).
+//! MinLZ `0x40` Seek Index parser and builder (SPEC §4.12).
 
 use alloc::vec::Vec;
 use whereat::at;

@@ -17,7 +17,7 @@
 // compression-bomb & DoS hardening (`Limits`), fallible allocations, `whereat` error traces,
 // cooperative `how-far::Pulse` cancellation.
 
-//! Wire-exact MinLZ v1.1/v1.2 framed `.mz` stream encoding and decoding (SPEC §4).
+//! Wire-exact MinLZ v1.1 framed `.mz` stream encoding and decoding (SPEC §4).
 //!
 //! Supports:
 //! - `0xff` Stream Identifier (magic `b"MinLz"` + block size log + `STREAM_FLAG_SIMD` +
@@ -192,7 +192,7 @@ pub(crate) fn parse_stream_id_body(body: &[u8]) -> CoreResult<StreamHeader> {
         return Err(Error::UnsupportedFeature("non-MinLZ stream magic"));
     }
     let info = body[MAGIC_BODY.len()];
-    // Bits 4..=5 of the info byte are reserved in MinLZ v1.1/v1.2.
+    // Bits 4..=5 of the info byte are reserved in MinLZ v1.1.
     if (info & 0x30) != 0 {
         return Err(Error::UnsupportedFeature("reserved stream header flag"));
     }
