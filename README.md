@@ -69,13 +69,8 @@ Every `SimdOptions` combination emits standard MinLZ v1.1 SIMD blocks readable b
 
 ```rust
 // Fast-decode archive preset (~0.1–0.3% larger than SmallestSimd, substantially faster decode)
-let fast_dec = mlz::SimdOptions::new()
-    .with_op_cost(2)?
-    .with_shape_tables(true)
-    .with_small_chunks(true)
-    .with_tight_chunk_limit(true);
-
-let mut enc = mlz::BlockEncoder::new(mlz::Level::SmallestSimd).with_simd_options(fast_dec);
+let mut enc = mlz::BlockEncoder::new(mlz::Level::SmallestSimd)
+    .with_simd_options(mlz::SimdOptions::fast_decode());
 let wire = enc.encode_to_vec(data, None)?;
 ```
 
@@ -130,13 +125,13 @@ Default features: `std`, `decode`, `encode`, `stream`, `simd`.
 
 ## License & attribution
 
-Licensed under **`Apache-2.0 AND MIT`**: the crate is licensed under the **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE)), and the opt-in AVX-512 byte histogram kernel is licensed under the **MIT License** ([LICENSE-histogram](LICENSE-histogram)).
+Licensed under **`Apache-2.0 AND MIT`**: the crate is licensed under the **Apache License, Version 2.0** ([LICENSE-APACHE](https://github.com/imazen/mlz/blob/main/LICENSE-APACHE)), and the opt-in AVX-512 byte histogram kernel is licensed under the **MIT License** ([LICENSE-histogram](https://github.com/imazen/mlz/blob/main/LICENSE-histogram)).
 
-See [NOTICE](NOTICE) and [LICENSE-histogram](LICENSE-histogram) for upstream attributions:
+See [NOTICE](https://github.com/imazen/mlz/blob/main/NOTICE) and [LICENSE-histogram](https://github.com/imazen/mlz/blob/main/LICENSE-histogram) for upstream attributions:
 
 - MinLZ v1.1 wire format and Pure safe-Rust translation derived from MinIO's `minlz` / `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
 - PivCo-Huffman block format by Marcin Zukowski (Apache-2.0).
-- Opt-in AVX-512 byte histogram kernel derived from Harold Aptroot's AVX-512 histogram (Copyright 2026 Harold Aptroot, MIT License — [LICENSE-histogram](LICENSE-histogram)).
+- Opt-in AVX-512 byte histogram kernel derived from Harold Aptroot's AVX-512 histogram (Copyright 2026 Harold Aptroot, MIT License — [LICENSE-histogram](https://github.com/imazen/mlz/blob/main/LICENSE-histogram)).
 
 ## AI-Generated Code Notice
 

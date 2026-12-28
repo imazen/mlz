@@ -1,0 +1,446 @@
+# mlz public API — supported surface (default features)
+# (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
+# Encodings: crate-name prefix stripped; auto traits collapse to a
+# count + exceptions; trait impls collapse to one roster line per
+# type (method signatures live at the trait definition); blanket
+# impls omitted; re-export duplicates annotated `[also: path]`.
+# DO NOT EDIT BY HAND — commit regenerated changes with the code.
+#
+# files: mlz.txt 406 lines (supported surface) | mlz.features.txt 113 added (features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-envelope,ext-rans,ext-rans-flat,ext-rans-simd,ext-transforms,simd,std,stream) | mlz.internal.txt 28 lines (28 hidden + 0 excluded-feature)
+# arch-unique surface: (none — portable on every target)
+
+## summary
+#
+#   pub modules                                 5
+#   pub types (struct/enum/trait/alias)        49
+#   pub consts/statics                        197
+#   free functions                             12
+#   inherent methods                          130
+#   struct fields                              24
+#   enum variants                              60
+#   re-exports                                  6
+#   trait roster entries (type × trait)       150
+#   auto-trait-complete types                  12
+#   auto-trait exceptions                      13
+#
+# per-module pub lines:
+#   (root)                          332
+#   block                            43
+#   error                            45
+#   pivco                            23
+#   stream                           40
+
+## items (367 lines)
+
+pub mod mlz
+pub use At
+pub use Pulse
+pub use Stop
+pub use StopOnly
+pub use StopReason
+pub use Unstoppable
+pub mod block
+pub block::Level::Balanced
+pub block::Level::BalancedSimd
+pub block::Level::Fastest
+pub block::Level::FastestSimd
+pub block::Level::Smallest
+pub block::Level::SmallestSimd
+pub block::Level::SuperFast
+pub block::Level::SuperFastSimd
+pub block::Level::Ultra
+pub block::Level::UltraSimd
+pub block::Level::Uncompressed
+pub const fn Level::from_numeric(i32) -> core::option::Option<Self> [also: (root)]
+pub const fn Level::is_simd(self) -> bool [also: (root)]
+pub const fn Level::numeric(self) -> i32 [also: (root)]
+pub fn block::BlockDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn block::BlockDecoder::decode_reuse_vec(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<()>
+pub fn block::BlockDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn block::BlockDecoder::estimate_resources(&error::BlockHeader) -> error::ResourceEstimate [also: (root)]
+pub const fn block::BlockDecoder::limits(&self) -> error::Limits [also: (root)]
+pub const fn block::BlockDecoder::new() -> Self [also: (root)]
+pub fn block::BlockDecoder::retained_bytes(&self) -> usize
+pub fn block::BlockDecoder::set_limits(&mut self, error::Limits)
+pub const fn block::BlockDecoder::with_limits(self, error::Limits) -> Self [also: (root)]
+pub const fn block::BlockDecoder::with_max_output_size(self, core::option::Option<u64>) -> Self [also: (root)]
+pub fn BlockEncoder::encode_append(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn BlockEncoder::encode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn BlockEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn BlockEncoder::level(&self) -> Level [also: (root)]
+pub const fn BlockEncoder::new(Level) -> Self [also: (root)]
+pub fn BlockEncoder::retained_bytes(&self) -> usize
+pub fn BlockEncoder::set_level(&mut self, Level)
+pub fn BlockEncoder::set_simd_options(&mut self, SimdOptions)
+pub const fn BlockEncoder::with_simd_options(self, SimdOptions) -> Self [also: (root)]
+pub fn block::ClassicDecoder::decode_into(&self, &[u8], &mut [u8], core::option::Option<&dyn enough::Stop>) -> error::CoreResult<error::DecodeOutcome>
+pub fn block::ClassicDecoder::decode_to_vec(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn block::ClassicDecoder::limits(&self) -> error::Limits [also: (root)]
+pub const fn block::ClassicDecoder::new() -> Self [also: (root)]
+pub fn block::ClassicDecoder::set_limits(&mut self, error::Limits)
+pub const fn block::ClassicDecoder::with_limits(self, error::Limits) -> Self [also: (root)]
+pub const fn block::ClassicDecoder::with_max_output_size(self, core::option::Option<u64>) -> Self [also: (root)]
+pub fn block::SimdBlockDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn block::SimdBlockDecoder::decode_reuse_vec(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<()>
+pub fn block::SimdBlockDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn block::SimdBlockDecoder::estimate_resources(&error::BlockHeader) -> error::ResourceEstimate [also: (root)]
+pub const fn block::SimdBlockDecoder::limits(&self) -> error::Limits [also: (root)]
+pub const fn block::SimdBlockDecoder::new() -> Self [also: (root)]
+pub fn block::SimdBlockDecoder::retained_bytes(&self) -> usize
+pub fn block::SimdBlockDecoder::set_limits(&mut self, error::Limits)
+pub const fn block::SimdBlockDecoder::with_limits(self, error::Limits) -> Self [also: (root)]
+pub const fn block::SimdBlockDecoder::with_max_output_size(self, core::option::Option<u64>) -> Self [also: (root)]
+pub const fn SimdOptions::fast_decode() -> Self [also: (root)]
+pub const fn SimdOptions::new() -> Self [also: (root)]
+pub const fn SimdOptions::with_delta_literals(self, bool) -> Self [also: (root)]
+pub const fn SimdOptions::with_literals_only(self, bool) -> Self [also: (root)]
+pub const fn SimdOptions::with_long_runs(self, bool) -> Self [also: (root)]
+pub const fn SimdOptions::with_no_overlap(self, bool) -> Self [also: (root)]
+pub fn SimdOptions::with_op_cost(self, u8) -> error::Result<Self>
+pub const fn SimdOptions::with_op_cost_clamped(self, u8) -> Self [also: (root)]
+pub const fn SimdOptions::with_shape_tables(self, bool) -> Self [also: (root)]
+pub const fn SimdOptions::with_small_chunks(self, bool) -> Self [also: (root)]
+pub const fn SimdOptions::with_split_cost(self, bool) -> Self [also: (root)]
+pub const fn SimdOptions::with_tight_chunk_limit(self, bool) -> Self [also: (root)]
+pub mod error
+pub error::BlockFormat::Classic
+pub error::BlockFormat::Literal
+pub error::BlockFormat::Simd
+pub error::Error::AllocationFailed
+pub error::Error::BlockSizeLimitExceeded
+pub error::Error::BlockSizeLimitExceeded::declared: usize
+pub error::Error::BlockSizeLimitExceeded::limit: usize
+pub error::Error::ChecksumMismatch
+pub error::Error::CorruptData(&'static str)
+pub error::Error::ExpansionRatioExceeded
+pub error::Error::ExpansionRatioExceeded::compressed: usize
+pub error::Error::ExpansionRatioExceeded::declared: u64
+pub error::Error::ExpansionRatioExceeded::max_ratio: u32
+pub error::Error::InputTooLarge
+pub error::Error::InputTooLarge::len: usize
+pub error::Error::InputTooLarge::max: usize
+pub error::Error::InsufficientSpace
+pub error::Error::InsufficientSpace::available: usize
+pub error::Error::InsufficientSpace::needed: usize
+pub error::Error::InvalidConfig(&'static str)
+pub error::Error::InvalidHeader
+pub error::Error::OutputLimitExceeded
+pub error::Error::OutputLimitExceeded::declared: u64
+pub error::Error::OutputLimitExceeded::limit: u64
+pub error::Error::SkippableLimitExceeded
+pub error::Error::Stopped(enough::reason::StopReason)
+pub error::Error::TrailingData
+pub error::Error::UnsupportedBlockFormat(error::BlockFormat)
+pub error::Error::UnsupportedChunk(u8)
+pub error::Error::UnsupportedFeature(&'static str)
+pub const fn error::BlockHeader::decoded_len(&self) -> usize [also: (root)]
+pub const fn error::BlockHeader::estimate_decode_memory(&self) -> error::ResourceEstimate [also: (root)]
+pub const fn error::BlockHeader::format(&self) -> error::BlockFormat [also: (root)]
+pub const fn error::BlockHeader::simd_chunk_limit(&self) -> core::option::Option<usize> [also: (root)]
+pub const fn error::DecodeOutcome::input_consumed(&self) -> usize [also: (root)]
+pub const fn error::DecodeOutcome::output_written(&self) -> usize [also: (root)]
+pub const fn error::Limits::check_block(&self, usize, usize) -> error::CoreResult<()> [also: (root)]
+pub const fn error::Limits::check_stream_output(&self, usize, u64) -> error::CoreResult<()> [also: (root)]
+pub const fn error::Limits::max_block_size(&self) -> usize [also: (root)]
+pub const fn error::Limits::max_empty_streams(&self) -> usize [also: (root)]
+pub const fn error::Limits::max_expansion_ratio(&self) -> core::option::Option<u32> [also: (root)]
+pub const fn error::Limits::max_output_size(&self) -> core::option::Option<u64> [also: (root)]
+pub const fn error::Limits::max_skippable_bytes(&self) -> u64 [also: (root)]
+pub const fn error::Limits::max_skippable_chunks(&self) -> usize [also: (root)]
+pub const fn error::Limits::new() -> Self [also: (root)]
+pub const fn error::Limits::stream_default() -> Self [also: (root)]
+pub const fn error::Limits::strict() -> Self [also: (root)]
+pub const fn error::Limits::unbounded() -> Self [also: (root)]
+pub const fn error::Limits::with_max_block_size(self, usize) -> Self [also: (root)]
+pub const fn error::Limits::with_max_empty_streams(self, usize) -> Self [also: (root)]
+pub const fn error::Limits::with_max_expansion_ratio(self, core::option::Option<u32>) -> Self [also: (root)]
+pub const fn error::Limits::with_max_output_size(self, core::option::Option<u64>) -> Self [also: (root)]
+pub const fn error::Limits::with_max_skippable_bytes(self, u64) -> Self [also: (root)]
+pub const fn error::Limits::with_max_skippable_chunks(self, usize) -> Self [also: (root)]
+pub const fn error::ResourceEstimate::new(usize, usize) -> Self [also: (root)]
+pub const fn error::ResourceEstimate::peak_memory_bytes_est(&self) -> usize [also: (root)]
+pub const fn error::ResourceEstimate::peak_memory_bytes_max(&self) -> usize [also: (root)]
+pub const fn error::max_encoded_block_len(usize) -> core::option::Option<usize>
+pub mod pivco
+pub struct pivco::Decoder
+pub fn pivco::Decoder::decode_into(&mut self, &[u8], &mut [u8], &pivco::Table, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<()>
+pub const fn pivco::Decoder::new() -> Self
+pub fn pivco::Decoder::retained_bytes(&self) -> usize
+pub const fn pivco::Decoder::working_memory_bound() -> usize
+pub struct pivco::Encoder
+pub fn pivco::Encoder::encode_append(&mut self, &[u8], &pivco::Table, &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn pivco::Encoder::encode_into(&mut self, &[u8], &pivco::Table, &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn pivco::Encoder::encode_to_vec(&mut self, &[u8], &pivco::Table, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn pivco::Encoder::histogram(&mut self, &mut [u64; 256], &[u8])
+pub const fn pivco::Encoder::new() -> Self
+pub fn pivco::Encoder::retained_bytes(&self) -> usize
+pub struct pivco::Shaper
+pub fn pivco::Shaper::shape(&mut self, &[u64; 256], &mut [u8; 256]) -> bool
+pub fn pivco::Shaper::shape_range(&mut self, &[u64; 256], &mut [u8; 256], usize, usize) -> bool
+pub fn pivco::Shaper::try_new() -> error::Result<Self>
+pub struct pivco::Table
+pub fn pivco::Table::encoded_block_len(&self, &[u64]) -> core::option::Option<usize>
+pub fn pivco::Table::from_lengths(&[u8; 256]) -> error::Result<Self>
+pub const fn pivco::Table::lengths(&self) -> &[u8; 256]
+pub fn pivco::Table::read_nibble_header(&[u8]) -> error::Result<(Self, usize)>
+pub fn pivco::Table::read_nibble_header_into(&mut self, &[u8]) -> error::Result<usize>
+pub fn pivco::Table::set_lengths(&mut self, &[u8; 256]) -> error::Result<()>
+pub const fn pivco::Table::valid(&self) -> bool
+pub fn pivco::Table::write_nibble_header(&self, &mut alloc::vec::Vec<u8>) -> error::Result<()>
+pub const pivco::MAX_CODE_LEN: usize
+pub fn pivco::build_lengths(&[u64], &mut [u8; 256]) -> bool
+pub mod stream
+pub struct stream::OffsetPair
+pub stream::OffsetPair::compressed: u64
+pub stream::OffsetPair::uncompressed: u64
+pub const fn stream::StreamConfig::block_size(&self) -> usize [also: (root)]
+pub const fn stream::StreamConfig::concurrency(&self) -> usize [also: (root)]
+pub const fn stream::StreamConfig::level(&self) -> Level [also: (root)]
+pub const fn stream::StreamConfig::new() -> Self [also: (root)]
+pub const fn stream::StreamConfig::padding(&self) -> usize [also: (root)]
+pub const fn stream::StreamConfig::with_block_size(self, usize) -> Self [also: (root)]
+pub const fn stream::StreamConfig::with_compressed_crc(self, bool) -> Self [also: (root)]
+pub const fn stream::StreamConfig::with_concurrency(self, usize) -> Self [also: (root)]
+pub const fn stream::StreamConfig::with_index(self, bool) -> Self [also: (root)]
+pub const fn stream::StreamConfig::with_level(self, Level) -> Self [also: (root)]
+pub const fn stream::StreamConfig::with_padding(self, usize) -> Self [also: (root)]
+pub const fn stream::StreamConfig::with_simd_options(self, SimdOptions) -> Self [also: (root)]
+pub const fn stream::StreamConfig::with_uncompressed_only(self, bool) -> Self [also: (root)]
+pub fn stream::StreamDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn stream::StreamDecoder::decode_into_concurrent(&mut self, &[u8], &mut [u8], usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn stream::StreamDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn stream::StreamDecoder::decode_to_vec_concurrent(&mut self, &[u8], usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn stream::StreamDecoder::limits(&self) -> error::Limits [also: (root)]
+pub const fn stream::StreamDecoder::new() -> Self [also: (root)]
+pub const fn stream::StreamDecoder::with_limits(self, error::Limits) -> Self [also: (root)]
+pub const fn stream::StreamDecoder::with_max_output_size(self, core::option::Option<u64>) -> Self [also: (root)]
+pub const fn stream::StreamDecoder::with_verify_checksums(self, bool) -> Self [also: (root)]
+pub const fn stream::StreamEncoder::config(&self) -> stream::StreamConfig [also: (root)]
+pub fn stream::StreamEncoder::encode_into(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<core::option::Option<StreamIndex>>
+pub fn stream::StreamEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn stream::StreamEncoder::encode_with_index(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<(alloc::vec::Vec<u8>, core::option::Option<StreamIndex>)>
+pub fn stream::StreamEncoder::new(stream::StreamConfig) -> Self
+pub const fn stream::StreamHeader::max_block_size(&self) -> usize [also: (root)]
+pub const fn stream::StreamHeader::uses_simd(&self) -> bool [also: (root)]
+pub fn StreamIndex::add(&mut self, u64, u64) -> error::Result<()>
+pub fn StreamIndex::append_to(&mut self, &mut alloc::vec::Vec<u8>, core::option::Option<u64>, core::option::Option<u64>) -> error::Result<()>
+pub fn StreamIndex::entries(&self) -> &[stream::OffsetPair]
+pub const fn StreamIndex::est_block_uncomp(&self) -> u64 [also: (root)]
+pub fn StreamIndex::find_offset(&self, u64) -> stream::OffsetPair
+pub fn StreamIndex::load_from_reader<R: alloc::io::read::Read + core::io::seek::Seek>(&mut R) -> core::io::error::Result<core::option::Option<Self>>
+pub const fn StreamIndex::new(u64) -> Self [also: (root)]
+pub fn StreamIndex::parse(&[u8]) -> error::Result<(Self, &[u8])>
+pub fn StreamIndex::parse_from_stream_tail(&[u8]) -> error::Result<core::option::Option<Self>>
+pub fn StreamIndex::reset(&mut self, u64)
+pub const fn StreamIndex::total_compressed(&self) -> core::option::Option<u64> [also: (root)]
+pub const fn StreamIndex::total_uncompressed(&self) -> core::option::Option<u64> [also: (root)]
+pub fn StreamReadSeeker<R>::get_ref(&self) -> &R
+pub fn StreamReadSeeker<R>::index(&self) -> &StreamIndex
+pub fn StreamReadSeeker<R>::into_inner(self) -> R
+pub fn StreamReader<R>::into_read_seeker(self, core::option::Option<StreamIndex>) -> core::io::error::Result<StreamReadSeeker<R>>
+pub fn StreamReader<R>::decode_concurrent<W: core::io::write::Write>(&mut self, W, usize) -> core::io::error::Result<u64>
+pub fn StreamReader<R>::get_ref(&self) -> &R
+pub fn StreamReader<R>::into_inner(self) -> R
+pub const fn StreamReader<R>::limits(&self) -> error::Limits [also: (root)]
+pub fn StreamReader<R>::new(R) -> Self
+pub fn StreamReader<R>::reset(&mut self, R)
+pub fn StreamReader<R>::skip(&mut self, u64) -> core::io::error::Result<()>
+pub fn StreamReader<R>::with_ignore_stream_identifier(self, bool) -> Self
+pub fn StreamReader<R>::with_limits(self, error::Limits) -> Self
+pub fn StreamReader<R>::with_max_output_size(self, core::option::Option<u64>) -> Self
+pub fn StreamReader<R>::with_user_chunk_cb<F>(self, u8, F) -> core::io::error::Result<Self> where F: core::ops::function::FnMut(&[u8]) -> core::io::error::Result<()> + core::marker::Send + 'static
+pub fn StreamReader<R>::with_verify_checksums(self, bool) -> Self
+pub fn StreamWriter<W>::finish(self) -> core::io::error::Result<W>
+pub fn StreamWriter<W>::finish_with_index(self) -> core::io::error::Result<(W, core::option::Option<StreamIndex>)>
+pub fn StreamWriter<W>::get_ref(&self) -> &W
+pub fn StreamWriter<W>::new(W) -> Self
+pub fn StreamWriter<W>::with_config(W, stream::StreamConfig) -> core::io::error::Result<Self>
+pub fn StreamWriter<W>::write_user_chunk(&mut self, u8, &[u8]) -> core::io::error::Result<()>
+pub const stream::CHUNK_TYPE_INDEX: u8
+pub const stream::CHUNK_TYPE_PADDING: u8
+pub const stream::DEFAULT_STREAM_BLOCK_SIZE: usize
+pub const stream::LEGACY_INDEX_CHUNK: u8
+pub const stream::MAX_STREAM_BLOCK_SIZE: usize
+pub const stream::MAX_STREAM_PADDING: usize
+pub const stream::MAX_USER_CHUNK_SIZE: usize
+pub const stream::MAX_USER_SKIPPABLE_CHUNK: u8
+pub const stream::MIN_STREAM_BLOCK_SIZE: usize
+pub const stream::MIN_USER_SKIPPABLE_CHUNK: u8
+pub fn stream::parse_stream_header(&[u8]) -> error::CoreResult<stream::StreamHeader>
+#[non_exhaustive] pub enum BlockFormat [also: error]
+pub BlockFormat::Classic
+pub BlockFormat::Literal
+pub BlockFormat::Simd
+#[non_exhaustive] pub enum Error [also: error]
+pub Error::AllocationFailed
+pub Error::BlockSizeLimitExceeded
+pub Error::BlockSizeLimitExceeded::declared: usize
+pub Error::BlockSizeLimitExceeded::limit: usize
+pub Error::ChecksumMismatch
+pub Error::CorruptData(&'static str)
+pub Error::ExpansionRatioExceeded
+pub Error::ExpansionRatioExceeded::compressed: usize
+pub Error::ExpansionRatioExceeded::declared: u64
+pub Error::ExpansionRatioExceeded::max_ratio: u32
+pub Error::InputTooLarge
+pub Error::InputTooLarge::len: usize
+pub Error::InputTooLarge::max: usize
+pub Error::InsufficientSpace
+pub Error::InsufficientSpace::available: usize
+pub Error::InsufficientSpace::needed: usize
+pub Error::InvalidConfig(&'static str)
+pub Error::InvalidHeader
+pub Error::OutputLimitExceeded
+pub Error::OutputLimitExceeded::declared: u64
+pub Error::OutputLimitExceeded::limit: u64
+pub Error::SkippableLimitExceeded
+pub Error::Stopped(enough::reason::StopReason)
+pub Error::TrailingData
+pub Error::UnsupportedBlockFormat(error::BlockFormat)
+pub Error::UnsupportedChunk(u8)
+pub Error::UnsupportedFeature(&'static str)
+#[non_exhaustive] pub enum Level [also: block]
+pub Level::Balanced
+pub Level::BalancedSimd
+pub Level::Fastest
+pub Level::FastestSimd
+pub Level::Smallest
+pub Level::SmallestSimd
+pub Level::SuperFast
+pub Level::SuperFastSimd
+pub Level::Ultra
+pub Level::UltraSimd
+pub Level::Uncompressed
+pub struct BlockDecoder [also: block]
+pub fn block::BlockDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn block::BlockDecoder::decode_reuse_vec(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<()>
+pub fn block::BlockDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn block::BlockDecoder::retained_bytes(&self) -> usize
+pub fn block::BlockDecoder::set_limits(&mut self, error::Limits)
+pub struct BlockEncoder [also: block]
+pub fn BlockEncoder::encode_append(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn BlockEncoder::encode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn BlockEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn BlockEncoder::retained_bytes(&self) -> usize
+pub fn BlockEncoder::set_level(&mut self, Level)
+pub fn BlockEncoder::set_simd_options(&mut self, SimdOptions)
+#[non_exhaustive] pub struct BlockHeader [also: error]
+pub struct ClassicDecoder [also: block]
+pub fn block::ClassicDecoder::decode_into(&self, &[u8], &mut [u8], core::option::Option<&dyn enough::Stop>) -> error::CoreResult<error::DecodeOutcome>
+pub fn block::ClassicDecoder::decode_to_vec(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn block::ClassicDecoder::set_limits(&mut self, error::Limits)
+#[non_exhaustive] pub struct DecodeOutcome [also: error]
+#[non_exhaustive] pub struct Limits [also: error]
+#[non_exhaustive] pub struct ResourceEstimate [also: error]
+pub struct SimdBlockDecoder [also: block]
+pub fn block::SimdBlockDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn block::SimdBlockDecoder::decode_reuse_vec(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<()>
+pub fn block::SimdBlockDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn block::SimdBlockDecoder::retained_bytes(&self) -> usize
+pub fn block::SimdBlockDecoder::set_limits(&mut self, error::Limits)
+#[non_exhaustive] pub struct SimdOptions [also: block]
+pub fn SimdOptions::with_op_cost(self, u8) -> error::Result<Self>
+pub struct StreamConfig [also: stream]
+pub struct StreamDecoder [also: stream]
+pub fn stream::StreamDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn stream::StreamDecoder::decode_into_concurrent(&mut self, &[u8], &mut [u8], usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn stream::StreamDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn stream::StreamDecoder::decode_to_vec_concurrent(&mut self, &[u8], usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub struct StreamEncoder [also: stream]
+pub fn stream::StreamEncoder::encode_into(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<core::option::Option<StreamIndex>>
+pub fn stream::StreamEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub fn stream::StreamEncoder::encode_with_index(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<(alloc::vec::Vec<u8>, core::option::Option<StreamIndex>)>
+pub fn stream::StreamEncoder::new(stream::StreamConfig) -> Self
+pub struct StreamHeader [also: stream]
+pub struct StreamIndex [also: stream]
+pub fn StreamIndex::add(&mut self, u64, u64) -> error::Result<()>
+pub fn StreamIndex::append_to(&mut self, &mut alloc::vec::Vec<u8>, core::option::Option<u64>, core::option::Option<u64>) -> error::Result<()>
+pub fn StreamIndex::entries(&self) -> &[stream::OffsetPair]
+pub fn StreamIndex::find_offset(&self, u64) -> stream::OffsetPair
+pub fn StreamIndex::load_from_reader<R: alloc::io::read::Read + core::io::seek::Seek>(&mut R) -> core::io::error::Result<core::option::Option<Self>>
+pub fn StreamIndex::parse(&[u8]) -> error::Result<(Self, &[u8])>
+pub fn StreamIndex::parse_from_stream_tail(&[u8]) -> error::Result<core::option::Option<Self>>
+pub fn StreamIndex::reset(&mut self, u64)
+pub struct StreamReadSeeker<R> [also: stream]
+pub fn StreamReadSeeker<R>::get_ref(&self) -> &R
+pub fn StreamReadSeeker<R>::index(&self) -> &StreamIndex
+pub fn StreamReadSeeker<R>::into_inner(self) -> R
+pub struct StreamReader<R> [also: stream]
+pub fn StreamReader<R>::into_read_seeker(self, core::option::Option<StreamIndex>) -> core::io::error::Result<StreamReadSeeker<R>>
+pub fn StreamReader<R>::decode_concurrent<W: core::io::write::Write>(&mut self, W, usize) -> core::io::error::Result<u64>
+pub fn StreamReader<R>::get_ref(&self) -> &R
+pub fn StreamReader<R>::into_inner(self) -> R
+pub fn StreamReader<R>::new(R) -> Self
+pub fn StreamReader<R>::reset(&mut self, R)
+pub fn StreamReader<R>::skip(&mut self, u64) -> core::io::error::Result<()>
+pub fn StreamReader<R>::with_ignore_stream_identifier(self, bool) -> Self
+pub fn StreamReader<R>::with_limits(self, error::Limits) -> Self
+pub fn StreamReader<R>::with_max_output_size(self, core::option::Option<u64>) -> Self
+pub fn StreamReader<R>::with_user_chunk_cb<F>(self, u8, F) -> core::io::error::Result<Self> where F: core::ops::function::FnMut(&[u8]) -> core::io::error::Result<()> + core::marker::Send + 'static
+pub fn StreamReader<R>::with_verify_checksums(self, bool) -> Self
+pub struct StreamWriter<W> [also: stream]
+pub fn StreamWriter<W>::finish(self) -> core::io::error::Result<W>
+pub fn StreamWriter<W>::finish_with_index(self) -> core::io::error::Result<(W, core::option::Option<StreamIndex>)>
+pub fn StreamWriter<W>::get_ref(&self) -> &W
+pub fn StreamWriter<W>::new(W) -> Self
+pub fn StreamWriter<W>::with_config(W, stream::StreamConfig) -> core::io::error::Result<Self>
+pub fn StreamWriter<W>::write_user_chunk(&mut self, u8, &[u8]) -> core::io::error::Result<()>
+pub const DEFAULT_MAX_EMPTY_STREAMS: usize [also: error]
+pub const DEFAULT_MAX_SKIPPABLE_BYTES: u64 [also: error]
+pub const DEFAULT_MAX_SKIPPABLE_CHUNKS: usize [also: error]
+pub const DEFAULT_STREAM_MAX_OUTPUT: u64 [also: error]
+pub const MAX_BLOCK_SIZE: usize [also: error, pivco]
+pub fn compress_block(&[u8], Level) -> error::Result<alloc::vec::Vec<u8>>
+pub fn compress_stream(&[u8], Level) -> error::Result<alloc::vec::Vec<u8>> [also: stream]
+pub fn decoded_block_len(&[u8]) -> error::CoreResult<usize> [also: error]
+pub fn decompress_block(&[u8], usize) -> error::Result<alloc::vec::Vec<u8>>
+pub fn decompress_stream(&[u8], u64) -> error::Result<alloc::vec::Vec<u8>> [also: stream]
+pub const fn max_encoded_block_len(usize) -> core::option::Option<usize>
+pub fn parse_block_header(&[u8]) -> error::CoreResult<error::BlockHeader> [also: error]
+pub type CoreResult<T> = core::result::Result<T, error::Error> [also: error]
+pub type Result<T> = core::result::Result<T, whereat::at::At<error::Error>> [also: error]
+
+## trait impls (25 types)
+
+BlockEncoder: Debug, Forget, Move
+Level: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
+SimdOptions: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+StreamIndex: Clone, Debug, Default, Eq, Forget, Move, PartialEq
+StreamReadSeeker<R>: Debug, Forget, Move, Read, Seek
+StreamReader<R>: Debug, Forget, Move, Read
+StreamWriter<W>: Debug, Forget, Move, Write
+block::BlockDecoder: Debug, Default, Forget, Move
+block::ClassicDecoder: Clone, Copy, Debug, Default, Forget, Move
+block::SimdBlockDecoder: Debug, Default, Forget, Move
+error::BlockFormat: Clone, Copy, Debug, Display, Eq, Forget, Hash, Move, PartialEq
+error::BlockHeader: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+error::DecodeOutcome: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+error::Error: Clone, Copy, Debug, Display, Eq, Error, Forget, From<enough::reason::StopReason>, Move, PartialEq
+error::Limits: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+error::ResourceEstimate: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+pivco::Decoder: Debug, Default, Forget, Move
+pivco::Encoder: Debug, Default, Forget, Move
+pivco::Shaper: Debug, Forget, Move
+pivco::Table: Clone, Debug, Default, Forget, Move
+stream::OffsetPair: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+stream::StreamConfig: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+stream::StreamDecoder: Debug, Default, Forget, Move
+stream::StreamEncoder: Debug, Forget, Move
+stream::StreamHeader: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+
+## auto traits
+
+12 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+BlockEncoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+StreamIndex: !Freeze !Send !Sync !Unpin !UnwindSafe
+StreamReadSeeker<R>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+StreamReader<R>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+StreamWriter<W>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+block::BlockDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+block::SimdBlockDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+error::Error: !Freeze !Send !Unpin !UnwindSafe
+pivco::Decoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+pivco::Encoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+pivco::Shaper: !Freeze !Send !Sync !Unpin !UnwindSafe
+stream::StreamDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+stream::StreamEncoder: !Freeze !Send !Sync !Unpin !UnwindSafe

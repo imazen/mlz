@@ -1,4 +1,6 @@
 /target/
+/apidoc/target/
+/apidoc/Cargo.lock
 /Cargo.lock
 /.workongoing
 /.zenbench/

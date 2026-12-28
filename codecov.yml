@@ -1,0 +1,20 @@
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+        informational: true
+    patch:
+      default:
+        target: auto
+        threshold: 1%
+        informational: true
+
+comment: false
+
+ignore:
+  # Benchmarks, fuzz harnesses and the API snapshot runner are not shipped.
+  - "benches/**"
+  - "fuzz/**"
+  - "apidoc/**"

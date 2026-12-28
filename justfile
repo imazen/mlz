@@ -56,8 +56,14 @@ check-docs:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features decode-classic
 
+api-doc:
+    cargo test --manifest-path apidoc/Cargo.toml
+
+api-doc-check:
+    ZEN_API_DOC=check cargo test --manifest-path apidoc/Cargo.toml
+
 package:
     cargo package --list
     cargo package
 
-check: fmt clippy test-matrix check-bare-metal check-wasm check-docs
+check: fmt clippy test-matrix check-bare-metal check-wasm check-docs api-doc-check

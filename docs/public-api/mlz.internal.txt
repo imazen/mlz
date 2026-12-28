@@ -1,0 +1,53 @@
+# mlz public API — doc(hidden) items and excluded-feature surface
+# excluded features: (none)
+# (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
+# Encodings: crate-name prefix stripped; auto traits collapse to a
+# count + exceptions; trait impls collapse to one roster line per
+# type (method signatures live at the trait definition); blanket
+# impls omitted; re-export duplicates annotated `[also: path]`.
+# DO NOT EDIT BY HAND — commit regenerated changes with the code.
+
+## summary
+#
+#   inherent methods                           11
+#   trait roster entries (type × trait)        17
+#
+# per-module pub lines:
+#   (root)                            2
+#   error                             5
+#   ext                               1
+#   stream                            3
+
+## items (11 lines)
+
+pub fn SimdOptions::assert_fields_are_eq(&self)
+pub fn StreamIndex::assert_fields_are_eq(&self)
+pub fn error::BlockHeader::assert_fields_are_eq(&self)
+pub fn error::DecodeOutcome::assert_fields_are_eq(&self)
+pub fn error::Error::assert_fields_are_eq(&self)
+pub fn error::Limits::assert_fields_are_eq(&self)
+pub fn error::ResourceEstimate::assert_fields_are_eq(&self)
+pub fn ext::envelope::EnvelopeHeader::assert_fields_are_eq(&self)
+pub fn stream::OffsetPair::assert_fields_are_eq(&self)
+pub fn stream::StreamConfig::assert_fields_are_eq(&self)
+pub fn stream::StreamHeader::assert_fields_are_eq(&self)
+
+## trait impls (17 types)
+
+Level: TrivialClone
+SimdOptions: TrivialClone
+block::ClassicDecoder: TrivialClone
+error::BlockFormat: TrivialClone
+error::BlockHeader: TrivialClone
+error::DecodeOutcome: TrivialClone
+error::Error: TrivialClone
+error::Limits: TrivialClone
+error::ResourceEstimate: TrivialClone
+ext::envelope::CodecId: TrivialClone
+ext::envelope::EnvelopeHeader: TrivialClone
+ext::envelope::StoredCodec: TrivialClone
+ext::envelope::TransformId: TrivialClone
+ext::transforms::BytePlaneOrder: TrivialClone
+stream::OffsetPair: TrivialClone
+stream::StreamConfig: TrivialClone
+stream::StreamHeader: TrivialClone
