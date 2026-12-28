@@ -15,11 +15,18 @@
 //! Reversible 1D byte-plane and numeric pre-transforms (`core`-only, zero heap allocation).
 //!
 //! Every forward transform has a bit-identical inverse. When `simd` is enabled, hot kernels
-//! (`bss2`, `bss4`, `zsplit_bf16`/`zjoin_bf16`, `zsplit_f32`/`zjoin_f32`) dispatch to pure
-//! safe-Rust AVX2, NEON, or WASM128 routines via `archmage`.
+//! (`bss2`, `bss4`, `bss8`, `zsplit_bf16`/`zjoin_bf16`, `zsplit_f32`/`zjoin_f32`,
+//! `zigzag_{encode,decode}_i8`, `delta_{encode,decode}_u8`) dispatch across Pure safe-Rust
+//! AVX-512 (opt-in `avx512`), AVX2, ARM64 NEON, and WASM128 routines.
 
 #[cfg(feature = "simd")]
 mod simd;
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
+mod simd_neon;
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+mod simd_wasm;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod simd_x86;
 
 use crate::error::{CoreResult, Error};
 
@@ -273,23 +280,35 @@ pub fn bss8_encode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
     check_same_len(src, dst)?;
     let n = src.len() / 8;
     let tail_off = n * 8;
-    for i in 0..n {
-        let base = i * 8;
-        match order {
-            BytePlaneOrder::LsbFirst => {
-                for w in 0..8 {
-                    dst[w * n + i] = src[base + w];
-                }
-            }
-            BytePlaneOrder::MsbFirst => {
-                for w in 0..8 {
-                    dst[(7 - w) * n + i] = src[base + w];
-                }
-            }
+    let (p0, rest) = dst.split_at_mut(n);
+    let (p1, rest) = rest.split_at_mut(n);
+    let (p2, rest) = rest.split_at_mut(n);
+    let (p3, rest) = rest.split_at_mut(n);
+    let (p4, rest) = rest.split_at_mut(n);
+    let (p5, rest) = rest.split_at_mut(n);
+    let (p6, rest) = rest.split_at_mut(n);
+    let (p7, tail) = rest.split_at_mut(n);
+    let mut planes = match order {
+        BytePlaneOrder::LsbFirst => [p0, p1, p2, p3, p4, p5, p6, p7],
+        BytePlaneOrder::MsbFirst => [p7, p6, p5, p4, p3, p2, p1, p0],
+    };
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::bss8_encode_simd(&src[..tail_off], &mut planes)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for (w, plane) in planes.iter_mut().enumerate() {
+        for (i, slot) in plane.iter_mut().enumerate().skip(done) {
+            *slot = src[i * 8 + w];
         }
     }
-    if tail_off < src.len() {
-        dst[tail_off..].copy_from_slice(&src[tail_off..]);
+    if !tail.is_empty() {
+        tail.copy_from_slice(&src[tail_off..]);
     }
     Ok(())
 }
@@ -299,23 +318,35 @@ pub fn bss8_decode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
     check_same_len(src, dst)?;
     let n = src.len() / 8;
     let tail_off = n * 8;
-    for i in 0..n {
-        let base = i * 8;
-        match order {
-            BytePlaneOrder::LsbFirst => {
-                for w in 0..8 {
-                    dst[base + w] = src[w * n + i];
-                }
-            }
-            BytePlaneOrder::MsbFirst => {
-                for w in 0..8 {
-                    dst[base + w] = src[(7 - w) * n + i];
-                }
-            }
+    let (p0, rest) = src.split_at(n);
+    let (p1, rest) = rest.split_at(n);
+    let (p2, rest) = rest.split_at(n);
+    let (p3, rest) = rest.split_at(n);
+    let (p4, rest) = rest.split_at(n);
+    let (p5, rest) = rest.split_at(n);
+    let (p6, rest) = rest.split_at(n);
+    let (p7, tail) = rest.split_at(n);
+    let planes = match order {
+        BytePlaneOrder::LsbFirst => [p0, p1, p2, p3, p4, p5, p6, p7],
+        BytePlaneOrder::MsbFirst => [p7, p6, p5, p4, p3, p2, p1, p0],
+    };
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::bss8_decode_simd(planes, &mut dst[..tail_off])
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for (w, plane) in planes.into_iter().enumerate() {
+        for (i, &b) in plane.iter().enumerate().skip(done) {
+            dst[i * 8 + w] = b;
         }
     }
-    if tail_off < src.len() {
-        dst[tail_off..].copy_from_slice(&src[tail_off..]);
+    if !tail.is_empty() {
+        dst[tail_off..].copy_from_slice(tail);
     }
     Ok(())
 }
@@ -598,7 +629,17 @@ pub fn zjoin_f16(
 /// Zigzag-encodes signed `i8` bytes into unsigned `u8` (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...`).
 pub fn zigzag_encode_i8(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
     check_same_len(src, dst)?;
-    for (d, &b) in dst.iter_mut().zip(src.iter()) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::zigzag_encode_i8_simd(src, dst)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for (d, &b) in dst[done..].iter_mut().zip(&src[done..]) {
         let x = b as i8;
         *d = ((x << 1) ^ (x >> 7)) as u8;
     }
@@ -608,7 +649,17 @@ pub fn zigzag_encode_i8(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
 /// Inverse of [`zigzag_encode_i8`].
 pub fn zigzag_decode_i8(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
     check_same_len(src, dst)?;
-    for (d, &z) in dst.iter_mut().zip(src.iter()) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::zigzag_decode_i8_simd(src, dst)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for (d, &z) in dst[done..].iter_mut().zip(&src[done..]) {
         *d = (z >> 1) ^ ((z & 1).wrapping_neg());
     }
     Ok(())
@@ -743,8 +794,18 @@ pub fn zigzag_decode_i64(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
 /// First-order wrapping byte delta (`dst[i] = src[i].wrapping_sub(src[i - 1])`).
 pub fn delta_encode_u8(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
     check_same_len(src, dst)?;
-    let mut prev = 0u8;
-    for (d, &b) in dst.iter_mut().zip(src.iter()) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::delta_encode_u8_simd(src, dst)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    let mut prev = if done > 0 { src[done - 1] } else { 0u8 };
+    for (d, &b) in dst[done..].iter_mut().zip(&src[done..]) {
         *d = b.wrapping_sub(prev);
         prev = b;
     }
@@ -754,8 +815,18 @@ pub fn delta_encode_u8(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
 /// Inverse of [`delta_encode_u8`]: prefix sum mod 256.
 pub fn delta_decode_u8(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
     check_same_len(src, dst)?;
-    let mut acc = 0u8;
-    for (d, &b) in dst.iter_mut().zip(src.iter()) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::delta_decode_u8_simd(src, dst)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    let mut acc = if done > 0 { dst[done - 1] } else { 0u8 };
+    for (d, &b) in dst[done..].iter_mut().zip(&src[done..]) {
         acc = acc.wrapping_add(b);
         *d = acc;
     }
