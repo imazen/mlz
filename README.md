@@ -1,8 +1,8 @@
 # mlz
 
-**Pure safe-Rust** (`no_std`, Rust edition 2024, MSRV `1.89`, Apache-2.0) implementation of the **MinLZ v1.1/v1.2** block format, framed `.mz` streams (CRC-32C, XXH3-64, seek index), and standalone PivCo-Huffman blocks.
+**Pure safe-Rust** (`no_std`, Rust edition 2024, MSRV `1.89`, Apache-2.0) implementation of the **MinLZ specification v1.1** block format (all levels `-1..=9` + delta literals), framed `.mz` streams (CRC-32C, XXH3-64, seek index, `StreamReadSeeker`, padding, user chunks, and multi-threaded encode/decode), and standalone PivCo-Huffman blocks.
 
-- **Pure safe-Rust (`#![forbid(unsafe_code)]`)** with runtime-dispatched AVX2, opt-in AVX-512, NEON, and WASM128 kernels.
+- **Pure safe-Rust** with runtime-dispatched AVX2, opt-in AVX-512, NEON, and WASM128 kernels.
 - **Compression-bomb & DoS hardened:** mandatory output caps, optional expansion-ratio limits, zero-allocation structural pre-validation before allocating output or scratch, fallible allocations everywhere, and bounded skippable/empty-stream budgets.
 - **Granular Cargo features & tiny WASM footprint:** `core`-only zero-`alloc` `ClassicDecoder` compiles to ~4.1 KiB (`wasm-opt -Oz`, ~1.7 KiB Brotli); separate concrete decoders (`ClassicDecoder`, `SimdBlockDecoder`, `pivco::Decoder`) let LTO tree-shake unused paths even under workspace feature unification.
 - **Cooperative cancellation:** `enough::Stop` on the `core`-only layer and `how_far::Pulse` on the `alloc` layer.
@@ -84,7 +84,7 @@ Licensed under the **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APA
 
 See [NOTICE](NOTICE) and [LICENSE-histogram](LICENSE-histogram) for upstream attributions:
 
-- MinLZ v1.1/v1.2 wire format and safe-Rust translation derived from MinIO's `minlz` / `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
+- MinLZ v1.1 wire format and safe-Rust translation derived from MinIO's `minlz` / `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
 - PivCo-Huffman block format by Marcin Zukowski (Apache-2.0).
 - Opt-in AVX-512 byte histogram kernel derived from Harold Aptroot's AVX-512 histogram (Copyright 2026 Harold Aptroot, MIT License — [LICENSE-histogram](LICENSE-histogram)).
 

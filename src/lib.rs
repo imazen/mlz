@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! **Pure safe-Rust** (`#![forbid(unsafe_code)]`, `no_std`) MinLZ v1.1/v1.2 compression and
-//! decompression with granular Cargo feature gates, compression-bomb & DoS hardening, peak
-//! SIMD throughput, and strictly separated opt-in Imazen extensions.
+//! **Pure safe-Rust** (`no_std`) implementation of the MinLZ specification v1.1 block format,
+//! framed `.mz` streams, and PivCo-Huffman blocks with granular Cargo feature gates,
+//! compression-bomb & DoS hardening, peak SIMD throughput, and strictly separated opt-in Imazen
+//! extensions.
 //!
 //! # Two additive API layers
 //!

@@ -996,11 +996,10 @@ impl core::fmt::Debug for StreamEncoder {
 impl StreamEncoder {
     /// Creates a new stream encoder with `config`.
     pub fn new(config: StreamConfig) -> Self {
-        let mut block_encoder = BlockEncoder::new(config.level);
         #[cfg(feature = "encode-simd")]
-        {
-            block_encoder = block_encoder.with_simd_options(config.simd_options);
-        }
+        let block_encoder = BlockEncoder::new(config.level).with_simd_options(config.simd_options);
+        #[cfg(not(feature = "encode-simd"))]
+        let block_encoder = BlockEncoder::new(config.level);
         Self {
             config,
             block_encoder,
