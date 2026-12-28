@@ -31,19 +31,21 @@
 //!   `Limits::max_skippable_bytes` and `Limits::max_skippable_chunks`).
 //! - `std::io::{Read, Write}` adapters ([`StreamReader`], [`StreamWriter`]) when `std` is enabled.
 
+#[cfg(feature = "std")]
+mod concurrent;
 pub(crate) mod crc32c;
 mod index;
 #[cfg(feature = "std")]
 mod io;
 
 pub use index::{CHUNK_TYPE_INDEX, LEGACY_INDEX_CHUNK, OffsetPair, StreamIndex};
-#[cfg(feature = "std")]
-pub use io::StreamReader;
 #[cfg(all(
     feature = "std",
     any(feature = "encode-classic", feature = "encode-simd")
 ))]
 pub use io::StreamWriter;
+#[cfg(feature = "std")]
+pub use io::{StreamReadSeeker, StreamReader};
 
 use alloc::vec::Vec;
 use how_far::Pulse;
@@ -80,6 +82,17 @@ pub(crate) const STREAM_HEADER_LEN: usize = CHUNK_HEADER_SIZE + MAGIC_BODY_LEN;
 pub(crate) const STREAM_FLAG_SIMD: u8 = 1 << 6;
 pub(crate) const STREAM_FLAG_EXT: u8 = 1 << 7;
 pub(crate) const STREAM_FLAG_DICT: u8 = 1 << 0;
+
+/// Minimum user-defined skippable chunk ID (`0x80`).
+pub const MIN_USER_SKIPPABLE_CHUNK: u8 = 0x80;
+/// Maximum user-defined skippable chunk ID (`0xbf`).
+pub const MAX_USER_SKIPPABLE_CHUNK: u8 = 0xbf;
+/// Padding skippable chunk ID (`0xfe`).
+pub const CHUNK_TYPE_PADDING: u8 = 0xfe;
+/// Maximum payload length of a single user or padding chunk (`16 MiB - 1`).
+pub const MAX_USER_CHUNK_SIZE: usize = (1 << 24) - 1;
+/// Maximum stream alignment padding (`4 MiB`, matching Go `minio/minlz`).
+pub const MAX_STREAM_PADDING: usize = 4 * 1024 * 1024;
 
 pub(crate) const CHUNK_TYPE_UNCOMPRESSED: u8 = 0x01;
 pub(crate) const CHUNK_TYPE_COMPRESSED: u8 = 0x02;
@@ -324,6 +337,54 @@ impl StreamDecoder {
         let mut target = OutputTarget::Vec(&mut out);
         self.decode_into_target(src, pulse, &mut target)?;
         Ok(out)
+    }
+
+    /// Decodes a complete `.mz` stream directly into `dst` using up to `concurrency` worker
+    /// threads (`std::thread::scope`), enforcing all [`Limits`] up front before decoding.
+    ///
+    /// On any decode error, checksum mismatch, or cancellation, written bytes in `dst` are
+    /// zeroed before returning `Err`. Falls back to sequential [`Self::decode_into`] when
+    /// `concurrency <= 1`.
+    #[cfg(feature = "std")]
+    pub fn decode_into_concurrent(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        concurrency: usize,
+        pulse: Option<&dyn Pulse>,
+    ) -> Result<DecodeOutcome> {
+        if concurrency <= 1 {
+            return self.decode_into(src, dst, pulse);
+        }
+        concurrent::decode_into_concurrent(
+            src,
+            dst,
+            &self.limits,
+            self.verify_checksums,
+            concurrency,
+            pulse,
+        )
+    }
+
+    /// Decodes a complete `.mz` stream into a single fallibly allocated `Vec<u8>` using up to
+    /// `concurrency` worker threads.
+    #[cfg(feature = "std")]
+    pub fn decode_to_vec_concurrent(
+        &mut self,
+        src: &[u8],
+        concurrency: usize,
+        pulse: Option<&dyn Pulse>,
+    ) -> Result<Vec<u8>> {
+        if concurrency <= 1 {
+            return self.decode_to_vec(src, pulse);
+        }
+        concurrent::decode_to_vec_concurrent(
+            src,
+            &self.limits,
+            self.verify_checksums,
+            concurrency,
+            pulse,
+        )
     }
 
     /// Decodes a complete `.mz` stream directly into `dst`, returning exact bytes consumed and
@@ -722,6 +783,48 @@ pub(crate) fn ensure_scratch(buf: &mut Vec<u8>, need: usize) -> CoreResult<()> {
     Ok(())
 }
 
+/// Appends zero-filled `0xfe` padding chunk(s) so `current_total + added` is a multiple of `align`.
+#[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
+pub(crate) fn append_padding_chunks(
+    dst: &mut Vec<u8>,
+    current_total: u64,
+    align: usize,
+) -> CoreResult<()> {
+    if align <= 1 {
+        return Ok(());
+    }
+    let align_u64 = align as u64;
+    let rem = current_total % align_u64;
+    if rem == 0 {
+        return Ok(());
+    }
+    let mut need = align_u64 - rem;
+    while need < CHUNK_HEADER_SIZE as u64 {
+        need = need
+            .checked_add(align_u64)
+            .ok_or(Error::InvalidConfig("padding alignment overflow"))?;
+    }
+    let mut remaining = usize::try_from(need).map_err(|_| Error::AllocationFailed)?;
+    dst.try_reserve(remaining)
+        .map_err(|_| Error::AllocationFailed)?;
+    while remaining > 0 {
+        let max_frame = CHUNK_HEADER_SIZE + MAX_USER_CHUNK_SIZE;
+        let frame_len = if remaining <= max_frame {
+            remaining
+        } else {
+            let max_first = remaining - CHUNK_HEADER_SIZE;
+            max_frame.min(max_first)
+        };
+        let payload_len = frame_len - CHUNK_HEADER_SIZE;
+        let mut hdr = [0u8; CHUNK_HEADER_SIZE];
+        put_chunk_header(&mut hdr, CHUNK_TYPE_PADDING, payload_len);
+        dst.extend_from_slice(&hdr);
+        dst.resize(dst.len() + payload_len, 0);
+        remaining -= frame_len;
+    }
+    Ok(())
+}
+
 /// Configuration builder for `.mz` stream encoding.
 #[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -733,6 +836,8 @@ pub struct StreamConfig {
     append_index: bool,
     compressed_crc: bool,
     uncompressed_only: bool,
+    padding: usize,
+    pub(crate) concurrency: usize,
 }
 
 #[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
@@ -761,6 +866,8 @@ impl StreamConfig {
             append_index: false,
             compressed_crc: false,
             uncompressed_only: false,
+            padding: 1,
+            concurrency: 1,
         }
     }
 
@@ -809,6 +916,23 @@ impl StreamConfig {
         self
     }
 
+    /// Pads the encoded stream with `0xfe` padding chunk(s) so total output size is a multiple
+    /// of `align` bytes (`1..=4 MiB`, default `1` = no padding). Matches Go `WriterPadding`
+    /// (placed before any `0x40` seek index so the index trailer remains at EOF).
+    #[inline]
+    pub const fn with_padding(mut self, align: usize) -> Self {
+        self.padding = align;
+        self
+    }
+
+    /// Sets worker thread count for multi-block stream encoding (`1` = sequential; `> 1` uses
+    /// `std::thread::scope` when `std` is enabled and produces wire-identical output).
+    #[inline]
+    pub const fn with_concurrency(mut self, threads: usize) -> Self {
+        self.concurrency = threads;
+        self
+    }
+
     /// Returns the configured compression level.
     #[inline]
     pub const fn level(&self) -> Level {
@@ -821,6 +945,18 @@ impl StreamConfig {
         self.block_size
     }
 
+    /// Returns the configured output alignment padding (`1` = disabled).
+    #[inline]
+    pub const fn padding(&self) -> usize {
+        self.padding
+    }
+
+    /// Returns the configured encoder worker concurrency.
+    #[inline]
+    pub const fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+
     #[inline]
     pub(crate) const fn uses_simd(&self) -> bool {
         !self.uncompressed_only && self.level.is_simd()
@@ -831,6 +967,9 @@ impl StreamConfig {
             return Err(Error::InvalidConfig(
                 "stream block_size must be in 4 KiB..=8 MiB",
             ));
+        }
+        if self.padding == 0 || self.padding > MAX_STREAM_PADDING {
+            return Err(Error::InvalidConfig("stream padding must be in 1..=4 MiB"));
         }
         Ok(())
     }
@@ -907,12 +1046,16 @@ impl StreamEncoder {
         }
         if src.is_empty() {
             // Wire-exact empty stream: bare 0x20 EOF chunk (matches Go minio/minlz).
+            let start = out.len();
             out.try_reserve(CHUNK_HEADER_SIZE)
                 .map_err(|_| at!(Error::AllocationFailed))?;
             out.extend_from_slice(&[CHUNK_TYPE_EOF, 0, 0, 0]);
+            append_padding_chunks(out, (out.len() - start) as u64, self.config.padding)
+                .map_err(|e| at!(e))?;
             return Ok(None);
         }
 
+        let start = out.len();
         let simd = self.config.uses_simd();
         let hdr = make_stream_header(self.config.block_size, simd);
         out.try_reserve(STREAM_HEADER_LEN + src.len().min(self.config.block_size) + 64)
@@ -925,15 +1068,39 @@ impl StreamEncoder {
             .then(|| StreamIndex::new(self.config.block_size as u64));
 
         let mut uncomp_off = 0u64;
-        for chunk in src.chunks(self.config.block_size) {
-            if let Some(p) = pulse {
-                p.check().map_err(|r| at!(Error::Stopped(r)))?;
+        #[cfg(feature = "std")]
+        let used_concurrent = if self.config.concurrency > 1 && src.len() > self.config.block_size {
+            let blocks: Vec<&[u8]> = src.chunks(self.config.block_size).collect();
+            let batch_size = (self.config.concurrency * 4).max(4);
+            for batch in blocks.chunks(batch_size) {
+                concurrent::encode_blocks_concurrent(
+                    self.config,
+                    batch,
+                    out,
+                    start,
+                    &mut index,
+                    &mut uncomp_off,
+                    pulse,
+                )?;
             }
-            if let Some(idx) = index.as_mut() {
-                idx.add(out.len() as u64, uncomp_off)?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "std"))]
+        let used_concurrent = false;
+
+        if !used_concurrent {
+            for chunk in src.chunks(self.config.block_size) {
+                if let Some(p) = pulse {
+                    p.check().map_err(|r| at!(Error::Stopped(r)))?;
+                }
+                if let Some(idx) = index.as_mut() {
+                    idx.add((out.len() - start) as u64, uncomp_off)?;
+                }
+                self.encode_single_chunk(out, chunk, pulse)?;
+                uncomp_off += chunk.len() as u64;
             }
-            self.encode_single_chunk(out, chunk, pulse)?;
-            uncomp_off += chunk.len() as u64;
         }
 
         // Mandatory 0x20 EOF chunk.
@@ -942,11 +1109,23 @@ impl StreamEncoder {
         out.extend_from_slice(&[CHUNK_TYPE_EOF, 0, 0, 0]);
 
         if let Some(mut idx) = index {
-            let comp_total = out.len() as u64;
-            idx.append_to(out, Some(uncomp_off), Some(comp_total))?;
+            let comp_total = if self.config.padding <= 1 {
+                Some((out.len() - start) as u64)
+            } else {
+                None
+            };
+            let mut idx_bytes = Vec::new();
+            idx.append_to(&mut idx_bytes, Some(uncomp_off), comp_total)?;
+            let total_with_idx = (out.len() - start + idx_bytes.len()) as u64;
+            append_padding_chunks(out, total_with_idx, self.config.padding).map_err(|e| at!(e))?;
+            out.try_reserve(idx_bytes.len())
+                .map_err(|_| at!(Error::AllocationFailed))?;
+            out.extend_from_slice(&idx_bytes);
             return Ok(Some(idx));
         }
 
+        append_padding_chunks(out, (out.len() - start) as u64, self.config.padding)
+            .map_err(|e| at!(e))?;
         Ok(None)
     }
 

@@ -303,6 +303,67 @@ impl StreamIndex {
         Ok(Some(idx))
     }
 
+    /// Loads a `0x40` (or legacy `0x99`) seek index from the trailer of a seekable stream,
+    /// restoring the original seek position before returning.
+    ///
+    /// Returns `Ok(None)` if the stream does not end with a MinLZ seek index trailer.
+    #[cfg(feature = "std")]
+    pub fn load_from_reader<R: std::io::Read + std::io::Seek>(
+        reader: &mut R,
+    ) -> std::io::Result<Option<Self>> {
+        use std::io::{ErrorKind, SeekFrom};
+
+        let saved = reader.stream_position()?;
+        let end = reader.seek(SeekFrom::End(0))?;
+        let min_len = (CHUNK_HEADER_SIZE + INDEX_HEADER.len() + 4 + INDEX_TRAILER.len()) as u64;
+        if end < min_len {
+            reader.seek(SeekFrom::Start(saved))?;
+            return Ok(None);
+        }
+
+        let tail_len = 4 + INDEX_TRAILER.len();
+        reader.seek(SeekFrom::Start(end - tail_len as u64))?;
+        let mut trailer = [0u8; 10];
+        reader.read_exact(&mut trailer)?;
+        if &trailer[4..] != INDEX_TRAILER.as_slice() {
+            reader.seek(SeekFrom::Start(saved))?;
+            return Ok(None);
+        }
+        let total_size =
+            u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) as u64;
+        let max_size = (CHUNK_HEADER_SIZE + ((1 << 24) - 1)) as u64;
+        if total_size < min_len || total_size > end || total_size > max_size {
+            let _ = reader.seek(SeekFrom::Start(saved));
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                Error::CorruptData("invalid seek index trailer size"),
+            ));
+        }
+
+        reader.seek(SeekFrom::Start(end - total_size))?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(total_size as usize).map_err(|_| {
+            let _ = reader.seek(SeekFrom::Start(saved));
+            std::io::Error::new(ErrorKind::OutOfMemory, Error::AllocationFailed)
+        })?;
+        buf.resize(total_size as usize, 0);
+        if let Err(e) = reader.read_exact(&mut buf) {
+            let _ = reader.seek(SeekFrom::Start(saved));
+            return Err(e);
+        }
+        reader.seek(SeekFrom::Start(saved))?;
+
+        let (idx, rest) = Self::parse(&buf)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e.decompose().0))?;
+        if !rest.is_empty() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                Error::CorruptData("trailing bytes after seek index"),
+            ));
+        }
+        Ok(Some(idx))
+    }
+
     fn parse_into<'a>(&mut self, bytes: &'a [u8]) -> CoreResult<&'a [u8]> {
         if bytes.len() <= CHUNK_HEADER_SIZE + INDEX_HEADER.len() + INDEX_TRAILER.len() {
             return Err(Error::CorruptData("truncated seek index"));

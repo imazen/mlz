@@ -272,3 +272,251 @@ fn stream_checksum_and_protocol_errors() {
         std::io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn stream_seek_padding_user_chunks_and_reader_extras() {
+    use std::io::{Cursor, Seek, SeekFrom};
+    use std::sync::{Arc, Mutex};
+
+    let data = Rng::make_structured(200_000, 0x5EE4_1337);
+
+    // 1. Padding + Index alignment (`0xfe` placed BEFORE `0x40` so trailer stays at EOF)
+    for align in [16usize, 4096] {
+        for with_idx in [false, true] {
+            let cfg = StreamConfig::new()
+                .with_level(Level::FastestSimd)
+                .with_block_size(32_768)
+                .with_index(with_idx)
+                .with_padding(align);
+
+            let (wire_enc, idx_enc) = StreamEncoder::new(cfg)
+                .encode_with_index(&data, None)
+                .unwrap();
+            assert_eq!(
+                wire_enc.len() % align,
+                0,
+                "StreamEncoder alignment failed for align={align} with_idx={with_idx}"
+            );
+
+            let mut w = StreamWriter::with_config(Vec::new(), cfg).unwrap();
+            w.write_all(&data).unwrap();
+            let (wire_w, idx_w) = w.finish_with_index().unwrap();
+            assert_eq!(
+                wire_w, wire_enc,
+                "StreamWriter != StreamEncoder with padding"
+            );
+            assert_eq!(idx_w, idx_enc);
+
+            assert_eq!(decompress_stream(&wire_enc, 1 << 20).unwrap(), data);
+            let parsed_tail = StreamIndex::parse_from_stream_tail(&wire_enc).unwrap();
+            assert_eq!(parsed_tail.is_some(), with_idx);
+        }
+    }
+
+    // Empty stream padding
+    let empty_pad = StreamEncoder::new(StreamConfig::new().with_padding(64))
+        .encode_to_vec(&[], None)
+        .unwrap();
+    assert_eq!(empty_pad.len() % 64, 0);
+    assert!(decompress_stream(&empty_pad, 1024).unwrap().is_empty());
+
+    // 2. StreamReadSeeker (Read + Seek) across Classic and SIMD indexed streams + non-zero base
+    for level in [Level::Fastest, Level::BalancedSimd, Level::FastestSimd] {
+        let cfg = StreamConfig::new()
+            .with_level(level)
+            .with_block_size(32_768)
+            .with_index(true)
+            .with_padding(512);
+        let wire = StreamEncoder::new(cfg).encode_to_vec(&data, None).unwrap();
+
+        // Load index from seekable reader and verify cursor position is restored.
+        let mut cur = Cursor::new(wire.as_slice());
+        cur.seek(SeekFrom::Start(0)).unwrap();
+        let loaded = StreamIndex::load_from_reader(&mut cur).unwrap().unwrap();
+        assert_eq!(cur.stream_position().unwrap(), 0);
+        assert_eq!(loaded.total_uncompressed(), Some(data.len() as u64));
+
+        let mut seeker = StreamReader::new(Cursor::new(wire.as_slice()))
+            .into_read_seeker(None)
+            .unwrap();
+        assert_eq!(seeker.index().total_uncompressed(), Some(data.len() as u64));
+
+        // Random seeks: start, middle, in-buffer forward skip, backward, near end, EOF
+        for &(seek_pos, expected_pos, read_len) in &[
+            (SeekFrom::Start(0), 0u64, 100usize),
+            (SeekFrom::Current(50), 150, 200), // in-buffer fast path
+            (SeekFrom::Start(70_000), 70_000, 40_000), // crosses multiple blocks
+            (SeekFrom::Current(-10_000), 100_000, 500), // backward seek
+            (SeekFrom::End(-500), (data.len() - 500) as u64, 500),
+            (SeekFrom::Start(32_768), 32_768, 128), // exact block boundary
+        ] {
+            let got_pos = seeker.seek(seek_pos).unwrap();
+            assert_eq!(got_pos, expected_pos, "level={level:?}");
+            let mut buf = vec![0u8; read_len];
+            seeker.read_exact(&mut buf).unwrap();
+            let s = expected_pos as usize;
+            assert_eq!(buf, data[s..s + read_len], "seek data mismatch at {s}");
+        }
+
+        // Seeking to EOF yields 0 bytes on read; negative seek returns InvalidInput.
+        assert_eq!(seeker.seek(SeekFrom::End(0)).unwrap(), data.len() as u64);
+        let mut tiny = [0u8; 8];
+        assert_eq!(seeker.read(&mut tiny).unwrap(), 0);
+        assert_eq!(seeker.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(
+            seeker.seek(SeekFrom::Current(-1)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    // 3. User skippable chunks (0x80..=0xbf), StreamReader::skip, reset, ignore_stream_identifier
+    let mut w = StreamWriter::with_config(
+        Vec::new(),
+        StreamConfig::new()
+            .with_level(Level::FastestSimd)
+            .with_block_size(32_768),
+    )
+    .unwrap();
+    w.write_all(&data[..50_000]).unwrap();
+    w.write_user_chunk(0x80, b"meta-chunk-alpha").unwrap();
+    w.write_all(&data[50_000..]).unwrap();
+    w.write_user_chunk(0x95, b"meta-chunk-beta").unwrap();
+    let wire_with_user = w.finish().unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::<(u8, Vec<u8>)>::new()));
+    let s1 = Arc::clone(&seen);
+    let s2 = Arc::clone(&seen);
+    let mut rdr = StreamReader::new(wire_with_user.as_slice())
+        .with_user_chunk_cb(0x80, move |b| {
+            s1.lock().unwrap().push((0x80, b.to_vec()));
+            Ok(())
+        })
+        .unwrap()
+        .with_user_chunk_cb(0x95, move |b| {
+            s2.lock().unwrap().push((0x95, b.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    let mut out = Vec::new();
+    rdr.read_to_end(&mut out).unwrap();
+    assert_eq!(out, data);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (0x80, b"meta-chunk-alpha".to_vec()),
+            (0x95, b"meta-chunk-beta".to_vec())
+        ]
+    );
+
+    // Reset + skip
+    rdr.reset(wire_with_user.as_slice());
+    rdr.skip(90_000).unwrap();
+    let mut tail = Vec::new();
+    rdr.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, data[90_000..]);
+
+    // Skip past EOF returns UnexpectedEof
+    rdr.reset(wire_with_user.as_slice());
+    assert_eq!(
+        rdr.skip(data.len() as u64 + 1).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+
+    // Ignore stream identifier: strip leading 10-byte `0xff` stream identifier
+    let plain_wire = StreamEncoder::new(
+        StreamConfig::new()
+            .with_level(Level::FastestSimd)
+            .with_block_size(32_768),
+    )
+    .encode_to_vec(&data, None)
+    .unwrap();
+    let mut headless = StreamReader::new(&plain_wire[10..]).with_ignore_stream_identifier(true);
+    let mut headless_out = Vec::new();
+    headless.read_to_end(&mut headless_out).unwrap();
+    assert_eq!(headless_out, data);
+}
+
+#[test]
+fn stream_concurrent_encode_and_decode_parity_and_safety() {
+    let data = Rng::make_structured(300_000, 0xC0C0_A0A0);
+
+    for level in [
+        Level::Uncompressed,
+        Level::Fastest,
+        Level::Balanced,
+        Level::FastestSimd,
+        Level::BalancedSimd,
+    ] {
+        let seq_cfg = StreamConfig::new()
+            .with_level(level)
+            .with_block_size(32_768)
+            .with_index(true)
+            .with_padding(256)
+            .with_concurrency(1);
+        let par_cfg = seq_cfg.with_concurrency(4);
+
+        let (seq_wire, seq_idx) = StreamEncoder::new(seq_cfg)
+            .encode_with_index(&data, None)
+            .unwrap();
+        let (par_wire, par_idx) = StreamEncoder::new(par_cfg)
+            .encode_with_index(&data, None)
+            .unwrap();
+        assert_eq!(
+            par_wire, seq_wire,
+            "concurrent StreamEncoder wire diverged from sequential for {level:?}"
+        );
+        assert_eq!(par_idx, seq_idx);
+
+        // StreamWriter with concurrency=4 matches byte-for-byte too!
+        let mut sw = StreamWriter::with_config(Vec::new(), par_cfg).unwrap();
+        sw.write_all(&data).unwrap();
+        let (sw_wire, sw_idx) = sw.finish_with_index().unwrap();
+        assert_eq!(
+            sw_wire, seq_wire,
+            "concurrent StreamWriter wire diverged for {level:?}"
+        );
+        assert_eq!(sw_idx, seq_idx);
+
+        // StreamDecoder::decode_into_concurrent & decode_to_vec_concurrent
+        let mut dec = StreamDecoder::new();
+        let mut dst = vec![0xEEu8; data.len()];
+        let outcome = dec
+            .decode_into_concurrent(&par_wire, &mut dst, 4, None)
+            .unwrap();
+        assert_eq!(outcome.output_written(), data.len());
+        assert_eq!(dst, data);
+
+        let vec_out = dec.decode_to_vec_concurrent(&par_wire, 4, None).unwrap();
+        assert_eq!(vec_out, data);
+
+        // StreamReader::decode_concurrent
+        let mut rdr = StreamReader::new(par_wire.as_slice());
+        let mut sink = Vec::new();
+        let written = rdr.decode_concurrent(&mut sink, 4).unwrap();
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(sink, data);
+
+        // Corrupt checksum in chunk 2 must fail and roll back dst to all zeros!
+        let mut bad = par_wire.clone();
+        bad[14] ^= 0x80;
+        let mut dirty = vec![0xAAu8; data.len()];
+        let err = dec
+            .decode_into_concurrent(&bad, &mut dirty, 4, None)
+            .unwrap_err();
+        assert_eq!(*err.error(), Error::ChecksumMismatch);
+        assert!(
+            dirty.iter().all(|&b| b == 0),
+            "concurrent decode failed to zero dst on checksum mismatch for {level:?}"
+        );
+
+        let mut bad_rdr = StreamReader::new(bad.as_slice());
+        let mut bad_sink = Vec::new();
+        assert_eq!(
+            bad_rdr
+                .decode_concurrent(&mut bad_sink, 4)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}

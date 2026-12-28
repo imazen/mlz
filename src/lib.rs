@@ -75,8 +75,6 @@ pub use block::SimdBlockDecoder;
 pub use block::SimdOptions;
 #[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
 pub use block::{BlockEncoder, Level};
-#[cfg(all(feature = "stream", feature = "std"))]
-pub use stream::StreamReader;
 #[cfg(all(
     feature = "stream",
     feature = "std",
@@ -90,6 +88,8 @@ pub use stream::StreamWriter;
 pub use stream::{StreamConfig, StreamEncoder, compress_stream};
 #[cfg(feature = "stream")]
 pub use stream::{StreamDecoder, StreamHeader, StreamIndex, decompress_stream};
+#[cfg(all(feature = "stream", feature = "std"))]
+pub use stream::{StreamReadSeeker, StreamReader};
 
 pub use enough::{Stop, StopReason, Unstoppable};
 #[cfg(feature = "alloc")]
