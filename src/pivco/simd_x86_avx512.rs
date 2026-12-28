@@ -71,6 +71,10 @@ macro_rules! unroll8 {
 
 #[inline(always)]
 fn tail_bits_u64(bm: &[u8], off: usize, rem: usize) -> u64 {
+    if let Some(bytes) = bm.get(off..off + 8) {
+        let w = u64::from_le_bytes(bytes.try_into().unwrap());
+        return w & ((1u64 << rem) - 1);
+    }
     let nb = rem.div_ceil(8);
     let mut w = 0u64;
     for i in 0..nb {
@@ -216,9 +220,10 @@ fn exec_op_512(t: X64V4xToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
     match op.kind {
         OP_VV | OP_CV => {
             let vv = op.kind == OP_VV;
-            let Some(bm) = bufs.input.get(bm_off..bm_off + k.div_ceil(8)) else {
+            if bm_off + k.div_ceil(8) > bufs.input.len() {
                 return false;
-            };
+            }
+            let bm = &bufs.input[bm_off..];
             let Some((src_buf, out_buf)) = select_src_out(bufs, op.src_bank, op.out_bank) else {
                 return false;
             };
@@ -232,27 +237,28 @@ fn exec_op_512(t: X64V4xToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
             {
                 return false;
             }
-            let out = &mut out_buf[out_off..out_off + k];
+            let out_slack = &mut out_buf[out_off..];
             let r: &[u8; WIN64_LEN] = src_buf[ro..ro + WIN64_LEN].try_into().unwrap();
             let nr = if vv {
                 let l: &[u8; WIN64_LEN] = src_buf[lo..lo + WIN64_LEN].try_into().unwrap();
-                merge_512::<true>(t, out, bm, l, r, 0)
+                merge_512::<true>(t, out_slack, k, bm, l, r, 0)
             } else {
-                merge_512::<false>(t, out, bm, r, r, op.p)
+                merge_512::<false>(t, out_slack, k, bm, r, r, op.p)
             };
             nr == op.kr as usize
         }
         OP_CC => {
-            let Some(bm) = bufs.input.get(bm_off..bm_off + k.div_ceil(8)) else {
+            if bm_off + k.div_ceil(8) > bufs.input.len() {
                 return false;
-            };
+            }
+            let bm = &bufs.input[bm_off..];
             let Some(out_buf) = select_out(bufs, op.out_bank) else {
                 return false;
             };
-            let Some(out) = out_buf.get_mut(out_off..out_off + k) else {
+            if out_off + k > out_buf.len() {
                 return false;
-            };
-            merge_cc_512(t, out, bm, op.p, op.q);
+            }
+            merge_cc_512(t, &mut out_buf[out_off..], k, bm, op.p, op.q);
             true
         }
         OP_V512 | OP_V128 => {
@@ -431,22 +437,25 @@ fn expand_step_512<const VV: bool>(
 }
 
 #[attune(v4x, import_intrinsics)]
-#[inline(never)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn merge_512<const VV: bool>(
     tok: X64V4xToken,
-    out: &mut [u8],
+    out_buf: &mut [u8],
+    k: usize,
     bm: &[u8],
     l: &[u8; WIN64_LEN],
     r: &[u8; WIN64_LEN],
     c: u8,
 ) -> usize {
-    let k = out.len();
     let cv = _mm512_set1_epi8(c as i8);
     // Broadcast scalar `black_box(0i64)` so `z0` stays in a ZMM register with zero stack spill.
     let z0 = _mm512_set1_epi64(core::hint::black_box(0i64));
     let (mut li, mut ri) = (0usize, 0usize);
 
-    let (out128, out_rest) = out.as_chunks_mut::<128>();
+    let k128 = k & !127;
+    let (out_main, out_rest_slack) = out_buf.split_at_mut(k128);
+    let (out128, _) = out_main.as_chunks_mut::<128>();
     let n128 = out128.len();
     let (bm_main, bm_rest) = bm.split_at(n128 * 16);
     let (bm16, _) = bm_main.as_chunks::<16>();
@@ -468,12 +477,13 @@ fn merge_512<const VV: bool>(
         ri += p1;
     }
 
+    let k_rem_all = k - k128;
     let mut oi = 0usize;
     let mut bi = 0usize;
-    if out_rest.len() >= 64 {
+    if k_rem_all >= 64 {
         let m = u64::from_le_bytes(bm_rest[0..8].try_into().unwrap());
         let v = expand_step_512::<VV>(tok, m, !m, l, li, r, ri, cv, z0);
-        let o0: &mut [u8; 64] = (&mut out_rest[0..64]).try_into().unwrap();
+        let o0: &mut [u8; 64] = (&mut out_rest_slack[0..64]).try_into().unwrap();
         _mm512_storeu_si512(o0, v);
         let p = m.count_ones() as usize;
         li += 64 - p;
@@ -487,32 +497,46 @@ fn merge_512<const VV: bool>(
         let m = tail_bits_u64(bm_rest, bi, rem);
         let kv = (1u64 << rem) - 1;
         let v = expand_step_512::<VV>(tok, m, !m & kv, l, li, r, ri, cv, z0);
-        let mut tmp = [0u8; 64];
-        _mm512_storeu_si512(&mut tmp, v);
-        out_rest[oi..].copy_from_slice(&tmp[..rem]);
+        if out_rest_slack.len() >= oi + 64 {
+            // Internal scratch banks always have >= 64 B slack past `out_off + k` (never live).
+            let dst64: &mut [u8; 64] = (&mut out_rest_slack[oi..oi + 64]).try_into().unwrap();
+            _mm512_storeu_si512(dst64, v);
+        } else {
+            let mut tmp = [0u8; 64];
+            _mm512_storeu_si512(&mut tmp, v);
+            out_rest_slack[oi..oi + rem].copy_from_slice(&tmp[..rem]);
+        }
         ri += m.count_ones() as usize;
     }
     ri
 }
 
 #[attune(v4x, import_intrinsics)]
-#[inline(never)]
-fn merge_cc_512(_tok: X64V4xToken, out: &mut [u8], bm: &[u8], p: u8, q: u8) {
+#[inline]
+fn merge_cc_512(_tok: X64V4xToken, out_buf: &mut [u8], k: usize, bm: &[u8], p: u8, q: u8) {
     let pv = _mm512_set1_epi8(p as i8);
     let qv = _mm512_set1_epi8(q as i8);
-    let (out64, out_rem) = out.as_chunks_mut::<64>();
+    let k64 = k & !63;
+    let (out_main, out_rest_slack) = out_buf.split_at_mut(k64);
+    let (out64, _) = out_main.as_chunks_mut::<64>();
     let (bm_main, bm_rem) = bm.split_at(out64.len() * 8);
     let (bm8, _) = bm_main.as_chunks::<8>();
     for (o, b) in out64.iter_mut().zip(bm8) {
         let m = u64::from_le_bytes(*b);
         _mm512_storeu_si512(o, _mm512_mask_blend_epi8(m, pv, qv));
     }
-    let rem = out_rem.len();
+    let rem = k & 63;
     if rem != 0 {
         let m = tail_bits_u64(bm_rem, 0, rem);
-        let mut tmp = [0u8; 64];
-        _mm512_storeu_si512(&mut tmp, _mm512_mask_blend_epi8(m, pv, qv));
-        out_rem.copy_from_slice(&tmp[..rem]);
+        let v = _mm512_mask_blend_epi8(m, pv, qv);
+        if out_rest_slack.len() >= 64 {
+            let dst64: &mut [u8; 64] = (&mut out_rest_slack[..64]).try_into().unwrap();
+            _mm512_storeu_si512(dst64, v);
+        } else {
+            let mut tmp = [0u8; 64];
+            _mm512_storeu_si512(&mut tmp, v);
+            out_rest_slack[..rem].copy_from_slice(&tmp[..rem]);
+        }
     }
 }
 

@@ -54,6 +54,56 @@ pub(crate) struct ExecBufs<'a> {
     pub(crate) r2s: &'a [u8; R2S_LEN],
 }
 
+#[derive(Clone, Copy)]
+enum PivcoTier {
+    Scalar,
+    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
+    Avx512(archmage::X64V4xToken),
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    Avx2(archmage::X64V3Token),
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
+    Neon(archmage::NeonToken),
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    Wasm128(archmage::Wasm128Token),
+}
+
+impl PivcoTier {
+    fn detect() -> Self {
+        #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
+        if let Some(tok) = archmage::X64V4xToken::summon() {
+            return Self::Avx512(tok);
+        }
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        if let Some(tok) = archmage::X64V3Token::summon() {
+            return Self::Avx2(tok);
+        }
+        #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
+        if let Some(tok) = archmage::NeonToken::summon() {
+            return Self::Neon(tok);
+        }
+        #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(tok) = archmage::Wasm128Token::summon() {
+            return Self::Wasm128(tok);
+        }
+        Self::Scalar
+    }
+
+    #[inline(always)]
+    fn exec(self, ops: &[Op], bufs: &mut ExecBufs<'_>) -> core::result::Result<(), usize> {
+        match self {
+            #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx512(tok) => super::simd_x86_avx512::exec_avx512(tok, ops, bufs),
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx2(tok) => super::simd_x86_avx2::exec_avx2(tok, ops, bufs),
+            #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
+            Self::Neon(tok) => super::simd_neon::exec_neon(tok, ops, bufs),
+            #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+            Self::Wasm128(tok) => super::simd_wasm::exec_wasm(tok, ops, bufs),
+            Self::Scalar => super::scalar::exec(ops, bufs),
+        }
+    }
+}
+
 /// Reusable standalone PivCo-Huffman block decoder (`1..=65,535` bytes per block).
 ///
 /// Construction via [`Decoder::new`] allocates nothing. On first use, lazily allocates two
@@ -64,6 +114,7 @@ pub struct Decoder {
     buf0: Vec<u8>,
     buf1: Vec<u8>,
     ops: Vec<Op>,
+    tier: Option<PivcoTier>,
 }
 
 impl core::fmt::Debug for Decoder {
@@ -82,6 +133,7 @@ impl Decoder {
             buf0: Vec::new(),
             buf1: Vec::new(),
             ops: Vec::new(),
+            tier: None,
         }
     }
 
@@ -172,28 +224,9 @@ impl Decoder {
             input: src,
             r2s: &t.r2s,
         };
-        exec_ops(ops, &mut bufs).map_err(|_| ERR_MERGE)
+        let tier = *self.tier.get_or_insert_with(PivcoTier::detect);
+        tier.exec(ops, &mut bufs).map_err(|_| ERR_MERGE)
     }
-}
-
-fn exec_ops(ops: &[Op], bufs: &mut ExecBufs<'_>) -> core::result::Result<(), usize> {
-    #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
-    if let Some(tok) = archmage::X64V4xToken::summon() {
-        return super::simd_x86_avx512::exec_avx512(tok, ops, bufs);
-    }
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-    if let Some(tok) = archmage::X64V3Token::summon() {
-        return super::simd_x86_avx2::exec_avx2(tok, ops, bufs);
-    }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
-    if let Some(tok) = archmage::NeonToken::summon() {
-        return super::simd_neon::exec_neon(tok, ops, bufs);
-    }
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    if let Some(tok) = archmage::Wasm128Token::summon() {
-        return super::simd_wasm::exec_wasm(tok, ops, bufs);
-    }
-    super::scalar::exec(ops, bufs)
 }
 
 struct Planner<'a> {

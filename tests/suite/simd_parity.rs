@@ -165,3 +165,141 @@ fn simd_tiers_produce_bit_identical_encode_and_decode() {
         "expected at least 1 SIMD permutation"
     );
 }
+
+#[test]
+fn simd_large_window_wide_and_delta_parity() {
+    // Construct a 1.1 MiB payload exercising WIN64K, WIN512K, WIN1M, clamped fallbacks,
+    // ESC_WIDE matches >64/>128/>192/>256 bytes, periodic short offsets (1..17), and >530 KiB offsets.
+    let mut rng = Rng::new(0xD3C0_DE51);
+    let mut big = Vec::with_capacity(1_100_000);
+    let seed_chunk: Vec<u8> = (0..4096).map(|_| rng.next_u64() as u8).collect();
+    big.extend_from_slice(&seed_chunk);
+    // Periodic short-offset runs (`o = 1, 2, 3, 7, 17`) + long repeated blocks (70, 140, 210, 275 B)
+    for &p in &[1usize, 2, 3, 7, 17] {
+        let pat: Vec<u8> = (0..p).map(|_| rng.next_u64() as u8).collect();
+        for i in 0..512 {
+            big.push(pat[i % p]);
+        }
+    }
+    while big.len() < 600_000 {
+        let pick = (rng.next_u64() as u8) % 6;
+        match pick {
+            0 => {
+                // Long 275-byte repeat triggering ml > 256 straight-line tail in ESC_WIDE
+                let off = 500 + ((rng.next_u64() as u8) as usize) * 8;
+                let start = big.len().saturating_sub(off);
+                for i in 0..275 {
+                    let b = big[start + (i % off.max(1))];
+                    big.push(b);
+                }
+            }
+            1 => {
+                // 145-byte repeat triggering ml > 128
+                let off = 200 + ((rng.next_u64() as u8) as usize) * 16;
+                let start = big.len().saturating_sub(off);
+                for i in 0..145 {
+                    let b = big[start + (i % off.max(1))];
+                    big.push(b);
+                }
+            }
+            2 => {
+                // 75-byte repeat triggering ml > 64
+                let off = 90 + ((rng.next_u64() as u8) as usize) * 4;
+                let start = big.len().saturating_sub(off);
+                for i in 0..75 {
+                    let b = big[start + (i % off.max(1))];
+                    big.push(b);
+                }
+            }
+            3 => {
+                // Long offset (> 70 KiB) copy
+                if big.len() > 75_000 {
+                    let start = big.len() - 72_000;
+                    for i in 0..80 {
+                        let b = big[start + i];
+                        big.push(b);
+                    }
+                }
+            }
+            4 => {
+                // Short match + literal noise
+                for _ in 0..24 {
+                    big.push((rng.next_u64() as u8) & 0x3F);
+                }
+            }
+            _ => {
+                // 215-byte repeat triggering ml > 192
+                let off = 300 + ((rng.next_u64() as u8) as usize) * 12;
+                let start = big.len().saturating_sub(off);
+                for i in 0..215 {
+                    let b = big[start + (i % off.max(1))];
+                    big.push(b);
+                }
+            }
+        }
+    }
+    // Second half (> 550 KiB -> 1.1 MiB) with > 540 KiB back-references exercising copy_clamp_*
+    // and WIN1M / WIN512K sliding transitions.
+    let mid = big.len();
+    big.extend_from_within(..450_000);
+    for i in 0..50_000 {
+        big.push(big[(i * 7) % mid] ^ ((i & 1) as u8));
+    }
+    big.truncate(1_100_000);
+
+    // 100 KiB payload (between WIN64K and WIN128K, exercising copy_clamp_fast / copy_clamp_wide_nopat)
+    let med = &big[..100_000];
+    // 80 KiB delta-friendly smoothly varying ramp + repeats
+    let mut delta_buf = Vec::with_capacity(80_000);
+    for i in 0..80_000usize {
+        delta_buf.push(((i * 3) ^ (i >> 6)) as u8);
+    }
+
+    let wire_big_l5 = BlockEncoder::new(Level::FastestSimd)
+        .encode_to_vec(&big, None)
+        .unwrap();
+    let wire_big_l4 = BlockEncoder::new(Level::SuperFastSimd)
+        .encode_to_vec(&big, None)
+        .unwrap();
+    let wire_med_l7 = BlockEncoder::new(Level::SmallestSimd)
+        .encode_to_vec(med, None)
+        .unwrap();
+    let wire_delta = BlockEncoder::new(Level::BalancedSimd)
+        .with_simd_options(mlz::SimdOptions::new().with_delta_literals(true))
+        .encode_to_vec(&delta_buf, None)
+        .unwrap();
+    let wire_delta_big = BlockEncoder::new(Level::FastestSimd)
+        .with_simd_options(mlz::SimdOptions::new().with_delta_literals(true))
+        .encode_to_vec(&big[..600_000], None)
+        .unwrap();
+
+    let report = archmage::testing::for_each_token_permutation(
+        archmage::testing::CompileTimePolicy::Warn,
+        |perm| {
+            let mut dec = SimdBlockDecoder::new();
+            let mut dst = vec![0u8; big.len()];
+
+            let out = dec.decode_into(&wire_big_l5, &mut dst, None).unwrap();
+            assert_eq!(out.output_written(), big.len());
+            assert_eq!(dst, big, "big L5 decode diverged on {perm}");
+
+            let out = dec.decode_into(&wire_big_l4, &mut dst, None).unwrap();
+            assert_eq!(out.output_written(), big.len());
+            assert_eq!(dst, big, "big L4 decode diverged on {perm}");
+
+            let out_med = dec.decode_to_vec(&wire_med_l7, None).unwrap();
+            assert_eq!(out_med, med, "med L7 decode diverged on {perm}");
+
+            let out_delta = dec.decode_to_vec(&wire_delta, None).unwrap();
+            assert_eq!(out_delta, delta_buf, "delta decode diverged on {perm}");
+
+            let out_dbig = dec.decode_to_vec(&wire_delta_big, None).unwrap();
+            assert_eq!(
+                out_dbig,
+                &big[..600_000],
+                "delta 600K decode diverged on {perm}"
+            );
+        },
+    );
+    assert!(report.permutations_run >= 1);
+}
