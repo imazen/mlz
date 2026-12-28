@@ -1,6 +1,8 @@
 # `mlz` Architecture, Feature Matrix & Public API
 
-`mlz` is a **Pure safe-Rust** (`#![forbid(unsafe_code)]`, `no_std`, Rust edition 2024, MSRV `1.89`) implementation of **MinLZ v1.1/v1.2** (block + stream framing + standalone PivCo-Huffman) with granular Cargo feature gates, compression-bomb & DoS hardening, peak SIMD throughput across x86-64 / ARM64 / WASM128, and strictly separated opt-in Imazen extensions.
+`mlz` is a **Pure safe-Rust** (`no_std`, Rust edition 2024, MSRV `1.89`) implementation of **MinLZ specification v1.1** (all levels `-1..=9` + delta literals, framed `.mz` streams with seek/padding/user-chunks/concurrency, and standalone PivCo-Huffman) with granular Cargo feature gates, compression-bomb & DoS hardening, peak SIMD throughput across x86-64 / ARM64 / WASM128, and strictly separated opt-in Imazen extensions.
+
+> **Specification roadmap:** `mlz` targets full parity with **MinLZ specification v1.1** (verified against `minio/minlz` `v1.3.3`). Future specification versions — including MinLZ v1.2 dictionaries — are planned once finalized; as of December 2026, the dictionary specification remains unreleased upstream and is still being revised.
 
 ---
 
@@ -41,11 +43,11 @@ Default features: `default = ["std", "decode", "encode", "stream", "simd"]`.
 | `decode-simd` | `decode-pivco` | `SimdBlockDecoder` (MinLZ v1.1 SIMD + Literal blocks) |
 | `decode` | `decode-classic`, `decode-simd` | Full MinLZ v1.1 block decode umbrella |
 | `encode-pivco` | `alloc` | `pivco::Encoder`, `pivco::Shaper`, `pivco::build_lengths` |
-| `encode-classic` | `alloc` | Classic encoders (`SuperFast` -1, `Fastest` 1) |
-| `encode-simd` | `encode-pivco` | SIMD encoders (`SuperFastSimd` 4, `FastestSimd` 5, `SmallestSimd` 7 + `SimdOptions`) |
-| `encode-ultra` | `encode-simd` | Optimal binary-tree + DP SIMD encoder (`UltraSimd` 9) |
+| `encode-classic` | `alloc` | Classic encoders (`SuperFast` -1, `Uncompressed` 0, `Fastest` 1, `Balanced` 2, `Smallest` 3) |
+| `encode-simd` | `encode-pivco` | SIMD encoders (`SuperFastSimd` 4, `FastestSimd` 5, `BalancedSimd` 6, `SmallestSimd` 7 + `SimdOptions` incl. `delta_literals`) |
+| `encode-ultra` | `encode-simd` | Optimal binary-tree + DP encoders (`Ultra` 8 + `UltraSimd` 9) |
 | `encode` | `encode-classic`, `encode-simd`, `encode-ultra` | Full MinLZ v1.1 + PivCo encode umbrella |
-| `stream` | `alloc`, `zenhash` | Framed `.mz` stream reader/writer (CRC-32C + XXH3-64 + EOF + `0x40` Index) |
+| `stream` | `alloc`, `zenhash` | Framed `.mz` streams (CRC-32C, chunk-interleaved XXH3-64, EOF, `0x40` Index, `StreamReadSeeker`, padding, user chunks, `std::thread::scope` concurrency) |
 | `simd` | `archmage` | Safe SIMD kernels (AVX2 V3, NEON, WASM128); disable for scalar + zero proc-macros |
 | `avx512` | `simd`, `archmage/avx512` | Opt-in AVX-512 V4x (`F/BW/VL/VBMI/VBMI2/VPOPCNTDQ`) + AVX-512 histogram |
 | `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`zsplit_f32`/`bf16`, `bss2/4/8`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`) |
@@ -95,9 +97,9 @@ src/
 ├── block/                      # [decode-classic / decode-simd / encode-*]
 │   ├── mod.rs, classic.rs, simd_decode.rs
 │   ├── simd_exec/{mod.rs, avx2.rs, avx512.rs, neon.rs, wasm.rs}
-│   └── encode/{mod.rs, emit.rs, format.rs, hash.rs, load_store.rs, classic_l0.rs, classic_l1.rs, simd_encode.rs, parse_fast.rs, parse_block.rs, parse_best.rs, parse_ultra.rs}
+│   └── encode/{mod.rs, emit.rs, format.rs, hash.rs, load_store.rs, classic_l0.rs, classic_l1.rs, classic_l2.rs, classic_l3.rs, simd_encode.rs, parse_fast.rs, parse_block.rs, parse_better.rs, parse_best.rs, parse_ultra.rs}
 ├── stream/                     # [stream]
-│   └── mod.rs, crc32c.rs, index.rs, io.rs
+│   └── mod.rs, crc32c.rs, index.rs, io.rs, concurrent.rs
 └── ext/                        # [ext-*]
     ├── mod.rs, envelope.rs
     ├── transforms/
@@ -130,7 +132,7 @@ Measured on `wasm32-unknown-unknown` `cdylib` (`opt-level = "z"`, `lto = "fat"`,
 
 `mlz` is licensed under the **Apache License, Version 2.0** (`LICENSE-APACHE`).
 See `NOTICE` and `LICENSE-histogram` for required upstream attributions:
-- MinLZ v1.1/v1.2 block format and safe Rust translation of MinIO `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
+- MinLZ v1.1 block format and safe Rust translation of MinIO `minlz-rs` (Copyright 2026 MinIO Inc., Apache-2.0).
 - PivCo-Huffman block format by Marcin Zukowski (Apache-2.0).
 - AVX-512 byte histogram kernel derived from Harold Aptroot's AVX-512 histogram (Copyright 2026 Harold Aptroot, MIT License — `LICENSE-histogram`).
 - Imazen safe-Rust rewrite, `archmage` SIMD integration, DoS/compression-bomb hardening, stream framing, and `mlz::ext` extensions (Copyright 2026 Imazen, Apache-2.0).

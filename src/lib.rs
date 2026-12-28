@@ -17,6 +17,13 @@
 //! compression-bomb & DoS hardening, peak SIMD throughput, and strictly separated opt-in Imazen
 //! extensions.
 //!
+//! # Specification status
+//!
+//! This crate implements **MinLZ specification v1.1** (2-way wire and seek parity with
+//! `minio/minlz` `v1.3.3`). Support for future specification versions — including MinLZ v1.2
+//! dictionaries — is planned once finalized; as of December 2026, the dictionary specification
+//! remains unreleased upstream and is still being revised.
+//!
 //! # Two additive API layers
 //!
 //! 1. **Zero-`alloc` `core`-only layer** (works with `--no-default-features --features decode-classic`

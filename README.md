@@ -2,6 +2,8 @@
 
 **Pure safe-Rust** (`no_std`, Rust edition 2024, MSRV `1.89`, Apache-2.0) implementation of the **MinLZ specification v1.1** block format (all levels `-1..=9` + delta literals), framed `.mz` streams (CRC-32C, XXH3-64, seek index, `StreamReadSeeker`, padding, user chunks, and multi-threaded encode/decode), and standalone PivCo-Huffman blocks.
 
+> **Specification status:** This crate implements **MinLZ specification v1.1** (verified for 2-way wire and seek parity against `minio/minlz` `v1.3.3`). Future specification versions — including MinLZ v1.2 dictionaries — are planned once finalized; as of December 2026, the dictionary specification remains unreleased upstream and is still under active revision.
+
 - **Pure safe-Rust** with runtime-dispatched AVX2, opt-in AVX-512, NEON, and WASM128 kernels.
 - **Compression-bomb & DoS hardened:** mandatory output caps, optional expansion-ratio limits, zero-allocation structural pre-validation before allocating output or scratch, fallible allocations everywhere, and bounded skippable/empty-stream budgets.
 - **Granular Cargo features & tiny WASM footprint:** `core`-only zero-`alloc` `ClassicDecoder` compiles to ~4.1 KiB (`wasm-opt -Oz`, ~1.7 KiB Brotli); separate concrete decoders (`ClassicDecoder`, `SimdBlockDecoder`, `pivco::Decoder`) let LTO tree-shake unused paths even under workspace feature unification.
