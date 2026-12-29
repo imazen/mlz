@@ -209,9 +209,9 @@ fn grow_zeroed(buf: &mut Vec<u8>, need: usize) -> CoreResult<()> {
     Ok(())
 }
 
-/// Extra tail slack on `lits.buf` (32 KiB + `PAD`) when `lz > 0` so 64-op AVX-512
-/// copy loops can slice fixed-size `&[u8; 32832]` windows with `u15` indices and zero bounds checks.
-const LIT_WIN_SLACK: usize = 32768 + PAD;
+/// Extra tail slack on `lits.buf` (32 KiB + 320 B) when `lz > 0` so fixed-size `&[u8; 32768 + 320]`
+/// literal windows eliminate bounds checks even across unrolled 288-byte escape copies.
+const LIT_WIN_SLACK: usize = 32768 + 320;
 
 impl SimdDecoder {
     pub(crate) fn new() -> Self {
