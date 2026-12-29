@@ -446,7 +446,7 @@ pub(super) fn zsplit_f32_wasm(
         let p3 =
             i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(od01, od23);
 
-        v128_store(de, v128_or(i8x16_shl(p3, 1), u8x16_shr(p2, 7)));
+        v128_store(de, v128_or(i8x16_add(p3, p3), u8x16_shr(p2, 7)));
         v128_store(ds, v128_or(v128_and(p3, m80), v128_and(p2, m7f)));
         v128_store(dm, p1);
         v128_store(dl, p0);
@@ -483,7 +483,7 @@ pub(super) fn zjoin_f32_wasm(
         let p1 = v128_load(sm);
         let p0 = v128_load(sl);
 
-        let p2 = v128_or(i8x16_shl(ev, 7), v128_and(sv, m7f));
+        let p2 = v128_or(v128_and(i16x8_shl(ev, 7), m80), v128_and(sv, m7f));
         let p3 = v128_or(v128_and(sv, m80), u8x16_shr(ev, 1));
 
         let u01_l = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(p0, p1);
@@ -551,8 +551,31 @@ pub(super) fn delta_encode_u8_wasm(_t: Wasm128Token, src: &[u8], dst: &mut [u8])
     end
 }
 
+#[attune(wasm128, import_intrinsics)]
+#[inline(always)]
+fn prefix_sum_u8x16(_t: Wasm128Token, mut v: v128, zero: v128) -> v128 {
+    // Contiguous cross-vector ranges `(16 - k)..(32 - k)` lower to single-instruction
+    // `vpalignr` on x86-64 V8/JSC and `ext` on ARM64 (unlike non-contiguous `0, 16..`).
+    v = i8x16_add(
+        v,
+        i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(zero, v),
+    );
+    v = i8x16_add(
+        v,
+        i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(zero, v),
+    );
+    v = i8x16_add(
+        v,
+        i8x16_shuffle::<12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27>(zero, v),
+    );
+    i8x16_add(
+        v,
+        i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23>(zero, v),
+    )
+}
+
 #[attune(wrap, import_intrinsics)]
-pub(super) fn delta_decode_u8_wasm(_t: Wasm128Token, src: &[u8], dst: &mut [u8]) -> usize {
+pub(super) fn delta_decode_u8_wasm(t: Wasm128Token, src: &[u8], dst: &mut [u8]) -> usize {
     let n = src.len() & !15;
     if n == 0 {
         return 0;
@@ -561,25 +584,42 @@ pub(super) fn delta_decode_u8_wasm(_t: Wasm128Token, src: &[u8], dst: &mut [u8])
     let mut carry = zero;
     let (src_c, _) = src[..n].as_chunks::<16>();
     let (dst_c, _) = dst[..n].as_chunks_mut::<16>();
-    for (s, d) in src_c.iter().zip(dst_c.iter_mut()) {
-        let mut v = v128_load(s);
-        v = i8x16_add(
-            v,
-            i8x16_shuffle::<16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>(v, zero),
-        );
-        v = i8x16_add(
-            v,
-            i8x16_shuffle::<16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13>(v, zero),
-        );
-        v = i8x16_add(
-            v,
-            i8x16_shuffle::<16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11>(v, zero),
-        );
-        v = i8x16_add(
-            v,
-            i8x16_shuffle::<16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7>(v, zero),
-        );
-        v = i8x16_add(v, carry);
+    let (src4, src_rem) = src_c.as_chunks::<4>();
+    let (dst4, dst_rem) = dst_c.as_chunks_mut::<4>();
+    // Compute 4 independent intra-vector prefix sums + a parallel carry tree so the
+    // loop-carried dependency on `carry` is a single `i8x16_add` per 64 bytes.
+    for ([s0, s1, s2, s3], [d0, d1, d2, d3]) in src4.iter().zip(dst4.iter_mut()) {
+        let p0 = prefix_sum_u8x16(t, v128_load(s0), zero);
+        let p1 = prefix_sum_u8x16(t, v128_load(s1), zero);
+        let p2 = prefix_sum_u8x16(t, v128_load(s2), zero);
+        let p3 = prefix_sum_u8x16(t, v128_load(s3), zero);
+
+        let e0 =
+            i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(p0, p0);
+        let e1 =
+            i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(p1, p1);
+        let e2 =
+            i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(p2, p2);
+        let e3 =
+            i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(p3, p3);
+
+        let e01 = i8x16_add(e0, e1);
+        let e23 = i8x16_add(e2, e3);
+        let e03 = i8x16_add(e01, e23);
+
+        let c1 = i8x16_add(carry, e0);
+        let c2 = i8x16_add(carry, e01);
+        let c3 = i8x16_add(c2, e2);
+
+        v128_store(d0, i8x16_add(p0, carry));
+        v128_store(d1, i8x16_add(p1, c1));
+        v128_store(d2, i8x16_add(p2, c2));
+        v128_store(d3, i8x16_add(p3, c3));
+        carry = i8x16_add(carry, e03);
+    }
+    for (s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        let p = prefix_sum_u8x16(t, v128_load(s), zero);
+        let v = i8x16_add(p, carry);
         carry =
             i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(v, v);
         v128_store(d, v);
