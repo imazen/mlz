@@ -86,6 +86,11 @@ impl Table {
     }
 
     pub(crate) fn set_lengths_raw(&mut self, lens: &[u8; 256]) -> CoreResult<()> {
+        // Neighboring blocks often share a code-length table; the schedule is a pure
+        // function of `lens`, so a 256-byte compare skips rebuilding it.
+        if self.nsched != 0 && self.lens == *lens {
+            return Ok(());
+        }
         self.nsched = 0;
         let or = lens
             .as_chunks::<8>()
@@ -185,7 +190,8 @@ impl Table {
         if !self.valid() {
             return None;
         }
-        let mut cum = [0u64; 257];
+        let nr = usize::from(self.nranks);
+        let mut cum = [0u32; 257];
         let (lens, s2r) = (
             &self.lens[..h.len().min(256)],
             &self.s2r[..h.len().min(256)],
@@ -195,32 +201,42 @@ impl Table {
                 if lens[s] == 0 {
                     return None;
                 }
-                cum[usize::from(s2r[s]) + 1] += f;
+                cum[usize::from(s2r[s]) + 1] += f as u32;
             }
         }
-        let c = &mut cum[..usize::from(self.nranks) + 1];
+        let c = &mut cum[..nr + 1];
         for r in 1..c.len() {
             c[r] += c[r - 1];
         }
-        Some(self.node_size(&cum, 0, 0, usize::from(self.nranks)))
+        Some(self.node_size(c, 0, 0, nr))
     }
 
-    fn node_size(&self, cum: &[u64; 257], rec: usize, lo: usize, hi: usize) -> usize {
-        let n = (cum[hi] - cum[lo]) as usize;
-        if n == 0 {
-            return 0;
-        }
-        let r = self.sched[rec];
-        let bm = (n + 7) >> 3;
-        match r.kind() {
-            KIND_FLAT => (n * usize::from(r.flat_depth()) + 7) >> 3,
-            KIND_BOTH => bm,
-            KIND_LEAF_LEFT => 2 + bm + self.node_size(cum, rec + 1, lo + 1, hi),
-            _ => {
-                let mid = usize::from(r.param) + 1;
-                2 + bm
-                    + self.node_size(cum, rec + 1, lo, mid)
-                    + self.node_size(cum, rec + usize::from(r.right), mid, hi)
+    fn node_size(&self, cum: &[u32], mut rec: usize, mut lo: usize, hi: usize) -> usize {
+        let mut total = 0usize;
+        loop {
+            let n = (cum[hi] - cum[lo]) as usize;
+            if n == 0 {
+                return total;
+            }
+            let r = self.sched[rec];
+            let bm = (n + 7) >> 3;
+            match r.kind() {
+                KIND_FLAT => return total + ((n * usize::from(r.flat_depth()) + 7) >> 3),
+                KIND_BOTH => return total + bm,
+                KIND_LEAF_LEFT => {
+                    total += 2 + bm;
+                    rec += 1;
+                    lo += 1;
+                }
+                _ => {
+                    let mid = usize::from(r.param) + 1;
+                    total += 2 + bm;
+                    if cum[mid] != cum[lo] {
+                        total += self.node_size(cum, rec + 1, lo, mid);
+                    }
+                    rec += usize::from(r.right);
+                    lo = mid;
+                }
             }
         }
     }
@@ -233,11 +249,16 @@ impl Table {
         }
         let mut h = [[0u8; 16]; 8];
         for i in 0..q {
-            for s in 0..8 {
-                h[s][usize::from(l[s * q + i] & 15)] += 1;
-            }
+            h[0][usize::from(l[i] & 15)] += 1;
+            h[1][usize::from(l[q + i] & 15)] += 1;
+            h[2][usize::from(l[2 * q + i] & 15)] += 1;
+            h[3][usize::from(l[3 * q + i] & 15)] += 1;
+            h[4][usize::from(l[4 * q + i] & 15)] += 1;
+            h[5][usize::from(l[5 * q + i] & 15)] += 1;
+            h[6][usize::from(l[6 * q + i] & 15)] += 1;
+            h[7][usize::from(l[7 * q + i] & 15)] += 1;
         }
-        h[0][0] += (256 - 8 * q) as u8;
+        h[0][0] = h[0][0].wrapping_add((256 - 8 * q) as u8);
 
         let mut count = [0u16; MAX_CODE_LEN + 1];
         let mut base = [0u8; 16];
@@ -273,12 +294,22 @@ impl Table {
         }
         let mut items = [0u8; 256];
         for i in 0..q {
-            for s in 0..8 {
-                let ln = usize::from(l[s * q + i] & 15);
-                let p = cur[s][ln];
-                items[usize::from(p)] = (s * q + i) as u8;
-                cur[s][ln] = p.wrapping_add(1);
+            macro_rules! place {
+                ($s:literal, $sym:expr) => {{
+                    let ln = usize::from(l[$sym] & 15);
+                    let p = cur[$s][ln];
+                    items[usize::from(p)] = ($sym) as u8;
+                    cur[$s][ln] = p.wrapping_add(1);
+                }};
             }
+            place!(0, i);
+            place!(1, q + i);
+            place!(2, 2 * q + i);
+            place!(3, 3 * q + i);
+            place!(4, 4 * q + i);
+            place!(5, 5 * q + i);
+            place!(6, 6 * q + i);
+            place!(7, 7 * q + i);
         }
 
         self.s2r = [0xFF; 256];

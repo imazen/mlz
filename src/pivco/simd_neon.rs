@@ -14,7 +14,9 @@
 // limitations under the License.
 //
 // Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), granular feature gates,
-// archmage SIMD dispatch, fallible allocations, and DoS hardening.
+// archmage SIMD dispatch, fallible allocations, DoS hardening, zero-panic outlined NEON
+// kernels (`WIN16_LEN = 65536 + 80` single-window 64B merge, specialized `vert_unpack_d`,
+// 32B `merge_cc_neon`, fast `d == 4` and `< 16` natural unpack, stack-free `tail_store`).
 
 // Pure-safe (`#![forbid(unsafe_code)]`) AArch64 NEON PivCo decode kernels via `archmage`.
 //
@@ -26,12 +28,21 @@ use archmage::prelude::*;
 
 use super::decode::ExecBufs;
 use super::scalar::{select_out, select_src_out};
-use super::{ARENA_SLACK, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128, OP_V512, OP_VV, Op, load64};
+use super::{ARENA_SLACK, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128, OP_V512, OP_VV, Op};
 
-static MERGE_TAB: [[[u8; 16]; 256]; 2] = merge_tabs();
-static NAT_UNPACK_TAB: [[[u8; 16]; 4]; 8] = nat_unpack_tabs();
+#[repr(align(16))]
+struct AlignedMergeTabs([[[u8; 16]; 256]; 2]);
+
+#[repr(align(16))]
+struct AlignedNatTabs([[[u8; 16]; 4]; 8]);
+
+static MERGE_TAB: AlignedMergeTabs = AlignedMergeTabs(merge_tabs());
+static NAT_UNPACK_TAB: AlignedNatTabs = AlignedNatTabs(nat_unpack_tabs());
 const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-const CC_SEL: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+const CC_SEL0: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+const CC_SEL1: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3];
+
+const WIN16_LEN: usize = 65536 + 80;
 
 const fn merge_tabs() -> [[[u8; 16]; 256]; 2] {
     let mut t = [[[0u8; 16]; 256]; 2];
@@ -88,6 +99,7 @@ pub(crate) fn exec_neon(t: NeonToken, ops: &[Op], bufs: &mut ExecBufs<'_>) -> Re
 }
 
 #[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
     let (k, d, bm_off, out_off) = (
         op.k as usize,
@@ -137,8 +149,9 @@ fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
             true
         }
         OP_V512 | OP_V128 => {
-            let ln = if op.kind == OP_V512 { 64 } else { 16 };
-            if !(2..=7).contains(&d) || !k.is_multiple_of(8 * ln) {
+            let wide = op.kind == OP_V512;
+            let blk = if wide { 512 } else { 128 };
+            if !(2..=7).contains(&d) || !k.is_multiple_of(blk) {
                 return false;
             }
             let Some(region) = bufs.input.get(bm_off..bm_off + k * d / 8) else {
@@ -155,7 +168,7 @@ fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
             let Some(out) = out_buf.get_mut(out_off..out_off + k) else {
                 return false;
             };
-            vert_unpack_neon(t, out, region, ln, op.d, lut);
+            vert_unpack_neon(t, out, region, d, wide, lut);
             true
         }
         OP_NAT => {
@@ -178,7 +191,7 @@ fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
             let Some(out) = out_buf.get_mut(out_off..out_off + k) else {
                 return false;
             };
-            nat_unpack_neon(t, out, region, op.d, lut);
+            nat_unpack_neon(t, out, region, d, lut);
             true
         }
         OP_COPY => {
@@ -201,9 +214,8 @@ fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
     }
 }
 
-const WIN16_LEN: usize = 65536 + 16;
-
 #[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn ld16_win(_t: NeonToken, s: &[u8; WIN16_LEN], off: usize) -> uint8x16_t {
     let i = off & 0xFFFF;
     let a: &[u8; 16] = s[i..i + 16].try_into().unwrap();
@@ -211,30 +223,53 @@ fn ld16_win(_t: NeonToken, s: &[u8; WIN16_LEN], off: usize) -> uint8x16_t {
 }
 
 #[attune(neon, import_intrinsics)]
-fn ld16(_t: NeonToken, s: &[u8], off: usize) -> uint8x16_t {
-    vld1q_u8(s[off..off + 16].try_into().unwrap())
-}
-
-#[attune(neon, import_intrinsics)]
-fn st16(_t: NeonToken, s: &mut [u8], off: usize, v: uint8x16_t) {
-    vst1q_u8((&mut s[off..off + 16]).try_into().unwrap(), v);
-}
-
-#[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn merge_idx(_t: NeonToken, m: u64) -> uint8x16_t {
-    let t0 = &MERGE_TAB[0][(m & 0xFF) as usize];
-    let t1 = &MERGE_TAB[1][((m >> 8) & 0xFF) as usize];
+    let t0 = &MERGE_TAB.0[0][(m & 0xFF) as usize];
+    let t1 = &MERGE_TAB.0[1][((m >> 8) & 0xFF) as usize];
     vsubq_u8(vld1q_u8(t0), vld1q_u8(t1))
 }
 
 #[inline(always)]
-fn tail_bits(bm: &[u8], off: usize, n: usize) -> u64 {
-    let b0 = bm[off];
-    let b1 = bm[off + usize::from(n > 8)];
+fn tail_bits(bm: &[u8], n: usize) -> u64 {
+    let b0 = bm[0];
+    let b1 = bm[usize::from(n > 8)];
     (u64::from(b0) | (u64::from(b1) << 8)) & ((1u64 << n) - 1)
 }
 
+/// Stores the `1..=15` low bytes of `v` into `dst` without a stack buffer or `memcpy`.
 #[attune(neon, import_intrinsics)]
+#[inline(always)]
+fn tail_store(_t: NeonToken, mut dst: &mut [u8], v: uint8x16_t) {
+    let n = dst.len();
+    debug_assert!((1..=15).contains(&n));
+    let u = vreinterpretq_u64_u8(v);
+    let mut w = vgetq_lane_u64::<0>(u);
+    if n & 8 != 0 {
+        let (head, tail) = dst.split_at_mut(8);
+        head.copy_from_slice(&w.to_le_bytes());
+        dst = tail;
+        w = vgetq_lane_u64::<1>(u);
+    }
+    if n & 4 != 0 {
+        let (head, tail) = dst.split_at_mut(4);
+        head.copy_from_slice(&(w as u32).to_le_bytes());
+        dst = tail;
+        w >>= 32;
+    }
+    if n & 2 != 0 {
+        let (head, tail) = dst.split_at_mut(2);
+        head.copy_from_slice(&(w as u16).to_le_bytes());
+        dst = tail;
+        w >>= 16;
+    }
+    if n & 1 != 0 {
+        dst[0] = w as u8;
+    }
+}
+
+#[attune(neon, import_intrinsics)]
+#[inline(never)]
 fn merge_neon<const VV: bool>(
     t: NeonToken,
     out: &mut [u8],
@@ -246,32 +281,91 @@ fn merge_neon<const VV: bool>(
 ) -> bool {
     let pv = vdupq_n_u8(p);
     let v240 = vdupq_n_u8(240);
-    let mut j = 0usize;
+    let mut nl = 0usize;
     let mut nr = 0usize;
 
+    // 64-byte unrolled merge with ONE fixed 80-byte window per child per 64 B:
+    // masks `& 0xFFFF` once per 64 B (not 4x), preloads chunk 0 before `vcnt+mul`,
+    // and keeps every chunk offset in `0..=63` (`+ 16 <= 79 < 80`, zero panics).
     let (out64, out_rest) = out.as_chunks_mut::<64>();
     let (bm_main64, bm_rest) = bm.split_at(out64.len() * 8);
     let (bm8, _) = bm_main64.as_chunks::<8>();
     for (o, b) in out64.iter_mut().zip(bm8) {
+        let rb = nr & 0xFFFF;
+        let lb = nl & 0xFFFF;
+        let rwin: &[u8; 80] = r[rb..rb + 80].try_into().unwrap();
+        let lwin: &[u8; 80] = l[lb..lb + 80].try_into().unwrap();
+
+        let r0 = vld1q_u8(<&[u8; 16]>::try_from(&rwin[0..16]).unwrap());
+        let l0 = if VV {
+            vld1q_u8(<&[u8; 16]>::try_from(&lwin[0..16]).unwrap())
+        } else {
+            pv
+        };
+
         let m = u64::from_le_bytes(*b);
         let pc = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(m))))
             .wrapping_mul(0x0101_0101_0101_0101);
-        for g in 0..4 {
-            let c = usize::from(((pc << 8) >> (16 * g)) as u8);
-            let idx = merge_idx(t, m >> (16 * g));
-            let nl = j - nr + 16 * g - c;
-            let nr_g = nr + c;
-            let x = if VV {
-                vqtbl1q_u8(ld16_win(t, l, nl), vsubq_u8(v240, idx))
-            } else {
-                pv
-            };
-            let v = vqtbx1q_u8(x, ld16_win(t, r, nr_g), idx);
-            let dst16: &mut [u8; 16] = (&mut o[16 * g..16 * g + 16]).try_into().unwrap();
-            vst1q_u8(dst16, v);
-        }
-        j += 64;
-        nr += (pc >> 56) as usize;
+
+        let i0 = merge_idx(t, m);
+        let x0 = if VV {
+            vqtbl1q_u8(l0, vsubq_u8(v240, i0))
+        } else {
+            pv
+        };
+        vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut o[0..16]).unwrap(),
+            vqtbx1q_u8(x0, r0, i0),
+        );
+
+        let c1 = usize::from((pc >> 8) as u8) & 63;
+        let i1 = merge_idx(t, m >> 16);
+        let r1 = vld1q_u8(<&[u8; 16]>::try_from(&rwin[c1..c1 + 16]).unwrap());
+        let x1 = if VV {
+            let l1_off = 16usize.wrapping_sub(c1) & 63;
+            let l1 = vld1q_u8(<&[u8; 16]>::try_from(&lwin[l1_off..l1_off + 16]).unwrap());
+            vqtbl1q_u8(l1, vsubq_u8(v240, i1))
+        } else {
+            pv
+        };
+        vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut o[16..32]).unwrap(),
+            vqtbx1q_u8(x1, r1, i1),
+        );
+
+        let c2 = usize::from((pc >> 24) as u8) & 63;
+        let i2 = merge_idx(t, m >> 32);
+        let r2 = vld1q_u8(<&[u8; 16]>::try_from(&rwin[c2..c2 + 16]).unwrap());
+        let x2 = if VV {
+            let l2_off = 32usize.wrapping_sub(c2) & 63;
+            let l2 = vld1q_u8(<&[u8; 16]>::try_from(&lwin[l2_off..l2_off + 16]).unwrap());
+            vqtbl1q_u8(l2, vsubq_u8(v240, i2))
+        } else {
+            pv
+        };
+        vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut o[32..48]).unwrap(),
+            vqtbx1q_u8(x2, r2, i2),
+        );
+
+        let c3 = usize::from((pc >> 40) as u8) & 63;
+        let i3 = merge_idx(t, m >> 48);
+        let r3 = vld1q_u8(<&[u8; 16]>::try_from(&rwin[c3..c3 + 16]).unwrap());
+        let x3 = if VV {
+            let l3_off = 48usize.wrapping_sub(c3) & 63;
+            let l3 = vld1q_u8(<&[u8; 16]>::try_from(&lwin[l3_off..l3_off + 16]).unwrap());
+            vqtbl1q_u8(l3, vsubq_u8(v240, i3))
+        } else {
+            pv
+        };
+        vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut o[48..64]).unwrap(),
+            vqtbx1q_u8(x3, r3, i3),
+        );
+
+        let tot = (pc >> 56) as usize;
+        nr += tot;
+        nl += 64 - tot;
     }
 
     let (out16, out_tail) = out_rest.as_chunks_mut::<16>();
@@ -280,24 +374,22 @@ fn merge_neon<const VV: bool>(
     for (o, b) in out16.iter_mut().zip(bm2) {
         let m = u64::from(u16::from_le_bytes(*b));
         let idx = merge_idx(t, m);
-        let nl = j - nr;
         let x = if VV {
             vqtbl1q_u8(ld16_win(t, l, nl), vsubq_u8(v240, idx))
         } else {
             pv
         };
-        let v = vqtbx1q_u8(x, ld16_win(t, r, nr), idx);
-        vst1q_u8(o, v);
-        j += 16;
-        nr += m.count_ones() as usize;
+        vst1q_u8(o, vqtbx1q_u8(x, ld16_win(t, r, nr), idx));
+        let pc = m.count_ones() as usize;
+        nr += pc;
+        nl += 16 - pc;
     }
 
     let rem = out_tail.len();
     let mut tail_v = vdupq_n_u8(0);
     if rem != 0 {
-        let m = tail_bits(bm_tail, 0, rem);
+        let m = tail_bits(bm_tail, rem);
         let idx = merge_idx(t, m);
-        let nl = j - nr;
         let x = if VV {
             vqtbl1q_u8(ld16_win(t, l, nl), vsubq_u8(v240, idx))
         } else {
@@ -310,53 +402,62 @@ fn merge_neon<const VV: bool>(
         return false;
     }
     if rem != 0 {
-        let mut tmp = [0u8; 16];
-        vst1q_u8(&mut tmp, tail_v);
-        out_tail.copy_from_slice(&tmp[..rem]);
+        tail_store(t, out_tail, tail_v);
     }
     true
 }
 
 #[attune(neon, import_intrinsics)]
-fn merge_cc_neon(_t: NeonToken, out: &mut [u8], bm: &[u8], p: u8, q: u8) {
+#[inline(never)]
+fn merge_cc_neon(t: NeonToken, out: &mut [u8], bm: &[u8], p: u8, q: u8) {
     let pv = vdupq_n_u8(p);
     let qv = vdupq_n_u8(q);
     let w = vld1q_u8(&BIT_WEIGHTS);
-    let sel = vld1q_u8(&CC_SEL);
-    let (out16, out_tail) = out.as_chunks_mut::<16>();
-    let (bm_main16, bm_tail) = bm.split_at(out16.len() * 2);
+    let sel0 = vld1q_u8(&CC_SEL0);
+    let sel1 = vld1q_u8(&CC_SEL1);
+
+    let (out32, out_rest) = out.as_chunks_mut::<32>();
+    let (bm_main32, bm_rest) = bm.split_at(out32.len() * 4);
+    let (bm4, _) = bm_main32.as_chunks::<4>();
+    for (o, b) in out32.iter_mut().zip(bm4) {
+        let m = u32::from_le_bytes(*b);
+        let mv = vreinterpretq_u8_u32(vdupq_n_u32(m));
+        let x0 = vqtbl1q_u8(mv, sel0);
+        let x1 = vqtbl1q_u8(mv, sel1);
+        vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut o[0..16]).unwrap(),
+            vbslq_u8(vtstq_u8(x0, w), qv, pv),
+        );
+        vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut o[16..32]).unwrap(),
+            vbslq_u8(vtstq_u8(x1, w), qv, pv),
+        );
+    }
+
+    let (out16, out_tail) = out_rest.as_chunks_mut::<16>();
+    let (bm_main16, bm_tail) = bm_rest.split_at(out16.len() * 2);
     let (bm2, _) = bm_main16.as_chunks::<2>();
     for (o, b) in out16.iter_mut().zip(bm2) {
         let m = u16::from_le_bytes(*b);
-        let x = vqtbl1q_u8(vreinterpretq_u8_u16(vdupq_n_u16(m)), sel);
+        let x = vqtbl1q_u8(vreinterpretq_u8_u16(vdupq_n_u16(m)), sel0);
         vst1q_u8(o, vbslq_u8(vtstq_u8(x, w), qv, pv));
     }
     let rem = out_tail.len();
     if rem != 0 {
-        let m = tail_bits(bm_tail, 0, rem) as u16;
-        let x = vqtbl1q_u8(vreinterpretq_u8_u16(vdupq_n_u16(m)), sel);
-        let v = vbslq_u8(vtstq_u8(x, w), qv, pv);
-        let mut tmp = [0u8; 16];
-        vst1q_u8(&mut tmp, v);
-        out_tail.copy_from_slice(&tmp[..rem]);
+        let m = tail_bits(bm_tail, rem) as u16;
+        let x = vqtbl1q_u8(vreinterpretq_u8_u16(vdupq_n_u16(m)), sel0);
+        tail_store(t, out_tail, vbslq_u8(vtstq_u8(x, w), qv, pv));
     }
 }
 
 #[attune(neon, import_intrinsics)]
-fn load_luts<const D: usize>(t: NeonToken, lut: &[u8]) -> (uint8x16x4_t, uint8x16x4_t) {
-    let lo = uint8x16x4_t(
-        ld16(t, lut, 0),
-        ld16(t, lut, 16),
-        ld16(t, lut, 32),
-        ld16(t, lut, 48),
-    );
+#[inline(always)]
+fn load_luts<const D: usize>(_t: NeonToken, lut: &[u8]) -> (uint8x16x4_t, uint8x16x4_t) {
+    let lo_arr: &[[u8; 16]; 4] = lut[0..64].as_chunks::<16>().0.try_into().unwrap();
+    let lo = vld1q_u8_x4(lo_arr);
     let hi = if D == 7 {
-        uint8x16x4_t(
-            ld16(t, lut, 64),
-            ld16(t, lut, 80),
-            ld16(t, lut, 96),
-            ld16(t, lut, 112),
-        )
+        let hi_arr: &[[u8; 16]; 4] = lut[64..128].as_chunks::<16>().0.try_into().unwrap();
+        vld1q_u8_x4(hi_arr)
     } else {
         lo
     };
@@ -364,6 +465,7 @@ fn load_luts<const D: usize>(t: NeonToken, lut: &[u8]) -> (uint8x16x4_t, uint8x1
 }
 
 #[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn lut_map<const D: usize>(
     _t: NeonToken,
     x: uint8x16_t,
@@ -402,176 +504,305 @@ macro_rules! cross {
     };
 }
 
+/// Zero-panic specialized vertical unpacker (`QN = 4` for V512, `QN = 1` for V128;
+/// `OB = 8 * QN`, `SB = D * QN`). Fixed `as_chunks::<OB>()` / `as_chunks::<SB>()`
+/// prove every `sb[j * QN + q]` and `ob[s * QN + q]` index statically at compile time.
 #[attune(neon, import_intrinsics)]
-fn vu_loop<const D: usize>(
+#[inline(never)]
+fn vu_loop_d<const D: usize, const QN: usize, const OB: usize, const SB: usize>(
     t: NeonToken,
     out: &mut [u8],
     src: &[u8],
-    ln: usize,
     lut: &[u8],
-    f: impl Fn([uint8x16_t; D]) -> [uint8x16_t; 8],
 ) {
     let (lo, hi) = load_luts::<D>(t, lut);
-    for (ob, sb) in out.chunks_exact_mut(8 * ln).zip(src.chunks_exact(D * ln)) {
-        let mut g = 0usize;
-        while g < ln {
-            let c: [uint8x16_t; D] = core::array::from_fn(|j| ld16(t, sb, g + j * ln));
-            let rows = f(c);
-            for (s, x) in rows.into_iter().enumerate() {
-                st16(t, ob, g + s * ln, lut_map::<D>(t, x, lo, hi));
-            }
-            g += 16;
+    let m = vdupq_n_u8(((1u32 << D) - 1) as u8);
+    let (out16, _) = out.as_chunks_mut::<16>();
+    let (src16, _) = src.as_chunks::<16>();
+    let (out_blks, _) = out16.as_chunks_mut::<OB>();
+    let (src_blks, _) = src16.as_chunks::<SB>();
+
+    for (ob, sb) in out_blks.iter_mut().zip(src_blks.iter()) {
+        for q in 0..QN {
+            let rows = match D {
+                2 => {
+                    let c0 = vld1q_u8(&sb[q]);
+                    let c1 = vld1q_u8(&sb[QN + q]);
+                    [
+                        low!(c0, m),
+                        mid!(2, c0, m),
+                        mid!(4, c0, m),
+                        top!(6, c0),
+                        low!(c1, m),
+                        mid!(2, c1, m),
+                        mid!(4, c1, m),
+                        top!(6, c1),
+                    ]
+                }
+                3 => {
+                    let c0 = vld1q_u8(&sb[q]);
+                    let c1 = vld1q_u8(&sb[QN + q]);
+                    let c2 = vld1q_u8(&sb[2 * QN + q]);
+                    [
+                        low!(c0, m),
+                        mid!(3, c0, m),
+                        cross!(6, c0, c1, m),
+                        mid!(1, c1, m),
+                        mid!(4, c1, m),
+                        cross!(7, c1, c2, m),
+                        mid!(2, c2, m),
+                        top!(5, c2),
+                    ]
+                }
+                4 => {
+                    let c0 = vld1q_u8(&sb[q]);
+                    let c1 = vld1q_u8(&sb[QN + q]);
+                    let c2 = vld1q_u8(&sb[2 * QN + q]);
+                    let c3 = vld1q_u8(&sb[3 * QN + q]);
+                    [
+                        low!(c0, m),
+                        top!(4, c0),
+                        low!(c1, m),
+                        top!(4, c1),
+                        low!(c2, m),
+                        top!(4, c2),
+                        low!(c3, m),
+                        top!(4, c3),
+                    ]
+                }
+                5 => {
+                    let c0 = vld1q_u8(&sb[q]);
+                    let c1 = vld1q_u8(&sb[QN + q]);
+                    let c2 = vld1q_u8(&sb[2 * QN + q]);
+                    let c3 = vld1q_u8(&sb[3 * QN + q]);
+                    let c4 = vld1q_u8(&sb[4 * QN + q]);
+                    [
+                        low!(c0, m),
+                        cross!(5, c0, c1, m),
+                        mid!(2, c1, m),
+                        cross!(7, c1, c2, m),
+                        cross!(4, c2, c3, m),
+                        mid!(1, c3, m),
+                        cross!(6, c3, c4, m),
+                        top!(3, c4),
+                    ]
+                }
+                6 => {
+                    let c0 = vld1q_u8(&sb[q]);
+                    let c1 = vld1q_u8(&sb[QN + q]);
+                    let c2 = vld1q_u8(&sb[2 * QN + q]);
+                    let c3 = vld1q_u8(&sb[3 * QN + q]);
+                    let c4 = vld1q_u8(&sb[4 * QN + q]);
+                    let c5 = vld1q_u8(&sb[5 * QN + q]);
+                    [
+                        low!(c0, m),
+                        cross!(6, c0, c1, m),
+                        cross!(4, c1, c2, m),
+                        top!(2, c2),
+                        low!(c3, m),
+                        cross!(6, c3, c4, m),
+                        cross!(4, c4, c5, m),
+                        top!(2, c5),
+                    ]
+                }
+                _ => {
+                    let c0 = vld1q_u8(&sb[q]);
+                    let c1 = vld1q_u8(&sb[QN + q]);
+                    let c2 = vld1q_u8(&sb[2 * QN + q]);
+                    let c3 = vld1q_u8(&sb[3 * QN + q]);
+                    let c4 = vld1q_u8(&sb[4 * QN + q]);
+                    let c5 = vld1q_u8(&sb[5 * QN + q]);
+                    let c6 = vld1q_u8(&sb[6 * QN + q]);
+                    [
+                        low!(c0, m),
+                        cross!(7, c0, c1, m),
+                        cross!(6, c1, c2, m),
+                        cross!(5, c2, c3, m),
+                        cross!(4, c3, c4, m),
+                        cross!(3, c4, c5, m),
+                        cross!(2, c5, c6, m),
+                        top!(1, c6),
+                    ]
+                }
+            };
+            vst1q_u8(&mut ob[q], lut_map::<D>(t, rows[0], lo, hi));
+            vst1q_u8(&mut ob[QN + q], lut_map::<D>(t, rows[1], lo, hi));
+            vst1q_u8(&mut ob[2 * QN + q], lut_map::<D>(t, rows[2], lo, hi));
+            vst1q_u8(&mut ob[3 * QN + q], lut_map::<D>(t, rows[3], lo, hi));
+            vst1q_u8(&mut ob[4 * QN + q], lut_map::<D>(t, rows[4], lo, hi));
+            vst1q_u8(&mut ob[5 * QN + q], lut_map::<D>(t, rows[5], lo, hi));
+            vst1q_u8(&mut ob[6 * QN + q], lut_map::<D>(t, rows[6], lo, hi));
+            vst1q_u8(&mut ob[7 * QN + q], lut_map::<D>(t, rows[7], lo, hi));
         }
     }
 }
 
 #[attune(neon, import_intrinsics)]
-fn vert_unpack_neon(t: NeonToken, out: &mut [u8], src: &[u8], ln: usize, d: u8, lut: &[u8]) {
-    let m = vdupq_n_u8((1u8 << d) - 1);
-    match d {
-        2 => vu_loop::<2>(t, out, src, ln, lut, |c| {
-            [
-                low!(c[0], m),
-                mid!(2, c[0], m),
-                mid!(4, c[0], m),
-                top!(6, c[0]),
-                low!(c[1], m),
-                mid!(2, c[1], m),
-                mid!(4, c[1], m),
-                top!(6, c[1]),
-            ]
-        }),
-        3 => vu_loop::<3>(t, out, src, ln, lut, |c| {
-            [
-                low!(c[0], m),
-                mid!(3, c[0], m),
-                cross!(6, c[0], c[1], m),
-                mid!(1, c[1], m),
-                mid!(4, c[1], m),
-                cross!(7, c[1], c[2], m),
-                mid!(2, c[2], m),
-                top!(5, c[2]),
-            ]
-        }),
-        4 => vu_loop::<4>(t, out, src, ln, lut, |c| {
-            [
-                low!(c[0], m),
-                top!(4, c[0]),
-                low!(c[1], m),
-                top!(4, c[1]),
-                low!(c[2], m),
-                top!(4, c[2]),
-                low!(c[3], m),
-                top!(4, c[3]),
-            ]
-        }),
-        5 => vu_loop::<5>(t, out, src, ln, lut, |c| {
-            [
-                low!(c[0], m),
-                cross!(5, c[0], c[1], m),
-                mid!(2, c[1], m),
-                cross!(7, c[1], c[2], m),
-                cross!(4, c[2], c[3], m),
-                mid!(1, c[3], m),
-                cross!(6, c[3], c[4], m),
-                top!(3, c[4]),
-            ]
-        }),
-        6 => vu_loop::<6>(t, out, src, ln, lut, |c| {
-            [
-                low!(c[0], m),
-                cross!(6, c[0], c[1], m),
-                cross!(4, c[1], c[2], m),
-                top!(2, c[2]),
-                low!(c[3], m),
-                cross!(6, c[3], c[4], m),
-                cross!(4, c[4], c[5], m),
-                top!(2, c[5]),
-            ]
-        }),
-        _ => vu_loop::<7>(t, out, src, ln, lut, |c| {
-            [
-                low!(c[0], m),
-                cross!(7, c[0], c[1], m),
-                cross!(6, c[1], c[2], m),
-                cross!(5, c[2], c[3], m),
-                cross!(4, c[3], c[4], m),
-                cross!(3, c[4], c[5], m),
-                cross!(2, c[5], c[6], m),
-                top!(1, c[6]),
-            ]
-        }),
+#[inline(always)]
+fn vert_unpack_neon(t: NeonToken, out: &mut [u8], src: &[u8], d: usize, wide: bool, lut: &[u8]) {
+    match (d, wide) {
+        (2, true) => vu_loop_d::<2, 4, 32, 8>(t, out, src, lut),
+        (3, true) => vu_loop_d::<3, 4, 32, 12>(t, out, src, lut),
+        (4, true) => vu_loop_d::<4, 4, 32, 16>(t, out, src, lut),
+        (5, true) => vu_loop_d::<5, 4, 32, 20>(t, out, src, lut),
+        (6, true) => vu_loop_d::<6, 4, 32, 24>(t, out, src, lut),
+        (7, true) => vu_loop_d::<7, 4, 32, 28>(t, out, src, lut),
+        (2, false) => vu_loop_d::<2, 1, 8, 2>(t, out, src, lut),
+        (3, false) => vu_loop_d::<3, 1, 8, 3>(t, out, src, lut),
+        (4, false) => vu_loop_d::<4, 1, 8, 4>(t, out, src, lut),
+        (5, false) => vu_loop_d::<5, 1, 8, 5>(t, out, src, lut),
+        (6, false) => vu_loop_d::<6, 1, 8, 6>(t, out, src, lut),
+        (7, false) => vu_loop_d::<7, 1, 8, 7>(t, out, src, lut),
+        _ => {}
+    }
+}
+
+#[inline(always)]
+fn load_le_upto7(s: &[u8]) -> u64 {
+    let mut w = 0u64;
+    let mut sh = 0u32;
+    let mut i = 0usize;
+    let len = s.len().min(7);
+    if len & 4 != 0 {
+        w = u64::from(u32::from_le_bytes(s[0..4].try_into().unwrap()));
+        i = 4;
+        sh = 32;
+    }
+    if len & 2 != 0 {
+        w |= u64::from(u16::from_le_bytes(s[i..i + 2].try_into().unwrap())) << sh;
+        i += 2;
+        sh += 16;
+    }
+    if len & 1 != 0 {
+        w |= u64::from(s[i]) << sh;
+    }
+    w
+}
+
+/// Fast natural-layout scalar tail for `< 16` symbols (zero NEON setup).
+#[inline(never)]
+fn nat_unpack_tail(out: &mut [u8], src: &[u8], du: usize, lut: &[u8]) {
+    let mask = (1usize << du) - 1;
+    let mut o = 0usize;
+    let mut s = 0usize;
+    let n = out.len();
+    if n >= 8 {
+        let mut x = if s + 8 <= src.len() {
+            u64::from_le_bytes(src[s..s + 8].try_into().unwrap())
+        } else {
+            load_le_upto7(&src[s..])
+        };
+        for dst in &mut out[..8] {
+            *dst = lut[(x as usize) & mask];
+            x >>= du;
+        }
+        o = 8;
+        s = du;
+    }
+    if o < n {
+        let mut x = if s + 8 <= src.len() {
+            u64::from_le_bytes(src[s..s + 8].try_into().unwrap())
+        } else {
+            load_le_upto7(&src[s..])
+        };
+        for dst in &mut out[o..] {
+            *dst = lut[(x as usize) & mask];
+            x >>= du;
+        }
     }
 }
 
 #[attune(neon, import_intrinsics)]
-fn nat_unpack_neon(t: NeonToken, out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+#[inline(always)]
+fn nat_unpack_neon(t: NeonToken, out: &mut [u8], src: &[u8], d: usize, lut: &[u8]) {
+    if !(2..=7).contains(&d) {
+        for (o, &c) in out.iter_mut().zip(src) {
+            *o = lut[usize::from(c)];
+        }
+        return;
+    }
+    if out.len() < 16 {
+        nat_unpack_tail(out, src, d, lut);
+        return;
+    }
     match d {
         2 => nat_loop::<2>(t, out, src, lut),
         3 => nat_loop::<3>(t, out, src, lut),
-        4 => nat_loop::<4>(t, out, src, lut),
+        4 => nat_loop_d4(t, out, src, lut),
         5 => nat_loop::<5>(t, out, src, lut),
         6 => nat_loop::<6>(t, out, src, lut),
         7 => nat_loop::<7>(t, out, src, lut),
-        _ => {
-            for (o, &c) in out.iter_mut().zip(src) {
-                *o = lut[usize::from(c)];
-            }
-        }
+        _ => {}
+    }
+}
+
+/// Fast nibble unpacker for `d == 4` (2 codes per byte -> `vzip1`/`vzip2` + `vqtbl1q_u8`).
+#[attune(neon, import_intrinsics)]
+#[inline(never)]
+fn nat_loop_d4(_t: NeonToken, out: &mut [u8], src: &[u8], lut: &[u8]) {
+    let t0 = vld1q_u8(<&[u8; 16]>::try_from(&lut[0..16]).unwrap());
+    let m0f = vdup_n_u8(0x0f);
+    let (out16, out_tail) = out.as_chunks_mut::<16>();
+    let (src8, _) = src.as_chunks::<8>();
+    for (o, s) in out16.iter_mut().zip(src8) {
+        let raw = vld1_u8(s);
+        let lo = vand_u8(raw, m0f);
+        let hi = vshr_n_u8::<4>(raw);
+        let code = vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi));
+        vst1q_u8(o, vqtbl1q_u8(t0, code));
+    }
+    if !out_tail.is_empty() {
+        nat_unpack_tail(out_tail, &src[out16.len() * 8..], 4, lut);
     }
 }
 
 #[attune(neon, import_intrinsics)]
+#[inline(never)]
 fn nat_loop<const D: usize>(t: NeonToken, out: &mut [u8], src: &[u8], lut: &[u8]) {
-    let tab = &NAT_UNPACK_TAB[D];
+    let tab = &NAT_UNPACK_TAB.0[D];
     let g0 = vld1q_u8(&tab[0]);
     let g1 = vld1q_u8(&tab[1]);
     let sh = vreinterpretq_s16_u8(vld1q_u8(&tab[2]));
     let mask = vld1q_u8(&tab[3]);
     let (lo, hi) = load_luts::<D>(t, lut);
 
-    let mut o = 0usize;
-    let mut s = 0usize;
-    let k_total = out.len();
+    let (out16, out_tail) = out.as_chunks_mut::<16>();
     let w = if D <= 4 { 8 } else { 16 };
-
-    while k_total - o >= 16 && src.len() - s >= w {
+    let stride = 2 * D;
+    let max_full = if src.len() >= w {
+        ((src.len() - w) / stride + 1).min(out16.len())
+    } else {
+        0
+    };
+    let mut s = 0usize;
+    let z8 = vdup_n_u8(0);
+    for o in &mut out16[..max_full] {
         let v = if D <= 4 {
-            let w64 = load64(src, s);
-            vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(w64), vcreate_u64(0)))
+            let a8: &[u8; 8] = src[s..s + 8].try_into().unwrap();
+            vcombine_u8(vld1_u8(a8), z8)
         } else {
-            ld16(t, src, s)
+            let a16: &[u8; 16] = src[s..s + 16].try_into().unwrap();
+            vld1q_u8(a16)
         };
         let a = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, g0)), sh);
         let b = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, g1)), sh);
         let x = vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b));
-        st16(t, out, o, lut_map::<D>(t, vandq_u8(x, mask), lo, hi));
-        o += 16;
-        s += 2 * D;
+        vst1q_u8(o, lut_map::<D>(t, vandq_u8(x, mask), lo, hi));
+        s += stride;
     }
 
-    while o < k_total {
-        let rem = k_total - o;
-        let need = (rem.min(16) * D).div_ceil(8);
-        let v = if src.len() - s >= 16 {
-            ld16(t, src, s)
-        } else {
-            let mut tmp = [0u8; 16];
-            tmp[..need].copy_from_slice(&src[s..s + need]);
-            vld1q_u8(&tmp)
-        };
-        let a = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, g0)), sh);
-        let b = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, g1)), sh);
-        let x = vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b));
-        let y = lut_map::<D>(t, vandq_u8(x, mask), lo, hi);
-        if rem < 16 {
-            let mut tmp = [0u8; 16];
-            vst1q_u8(&mut tmp, y);
-            out[o..k_total].copy_from_slice(&tmp[..rem]);
-            return;
+    let rem_full = out16.len() - max_full;
+    if rem_full != 0 || !out_tail.is_empty() {
+        let done_out = max_full * 16;
+        let rem_slice = &mut out[done_out..];
+        let mut o_off = 0usize;
+        while rem_slice.len() - o_off >= 16 {
+            nat_unpack_tail(&mut rem_slice[o_off..o_off + 16], &src[s..], D, lut);
+            o_off += 16;
+            s += stride;
         }
-        st16(t, out, o, y);
-        o += 16;
-        s += 2 * D;
+        if o_off < rem_slice.len() {
+            nat_unpack_tail(&mut rem_slice[o_off..], &src[s..], D, lut);
+        }
     }
 }

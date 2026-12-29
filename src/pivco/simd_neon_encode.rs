@@ -14,26 +14,36 @@
 // limitations under the License.
 //
 // Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), granular feature gates,
-// archmage SIMD dispatch, fallible allocations, and DoS hardening.
+// archmage SIMD dispatch, fallible allocations, DoS hardening, and zero-panic fixed-window
+// NEON partition/pack kernels.
 
 // Pure-safe (`#![forbid(unsafe_code)]`) AArch64 NEON PivCo encode kernels.
 //
 // Derived from MinIO's Apache-2.0 `minlz::pivco::kernel::neon` / Marcin Zukowski's
-// Apache-2.0 PivCo-Huffman NEON primitives, adapted to bounds-checked slices and
+// Apache-2.0 PivCo-Huffman NEON primitives, adapted to zero-panic fixed-window slices and
 // zero raw pointers.
 
 use archmage::prelude::*;
 
 use super::vert_split;
 
+#[repr(align(16))]
+struct AlignedP16A([[u8; 16]; 256]);
+#[repr(align(16))]
+struct AlignedP16B([[u8; 32]; 256]);
+#[repr(align(16))]
+struct AlignedCtab([[[u8; 8]; 256]; 2]);
+#[repr(align(16))]
+struct AlignedNatPack([[[u8; 16]; 5]; 8]);
+
 /// P16_A[m0] with P16_B[m1][pc0..] compacts the left ranks of 16 lanes forward
 /// and the right ranks backward, as upstream's NEON partition tables.
-static P16_A: [[u8; 16]; 256] = p16_tabs().0;
-static P16_B: [[u8; 32]; 256] = p16_tabs().1;
+static P16_A: AlignedP16A = AlignedP16A(p16_tabs().0);
+static P16_B: AlignedP16B = AlignedP16B(p16_tabs().1);
 /// CTAB[0/1][m] compacts right ranks of the low/high eight lanes forward.
-static CTAB: [[[u8; 8]; 256]; 2] = ctabs();
+static CTAB: AlignedCtab = AlignedCtab(ctabs());
 /// Natural-pack compacting table and per-level variable shift counts.
-static NAT_PACK_TAB: [[[u8; 16]; 5]; 8] = nat_pack_tabs();
+static NAT_PACK_TAB: AlignedNatPack = AlignedNatPack(nat_pack_tabs());
 
 const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
@@ -90,8 +100,6 @@ const fn nat_pack_tabs() -> [[[u8; 16]; 5]; 8] {
     let mut t = [[[0u8; 16]; 5]; 8];
     let mut d = 2;
     while d <= 7 {
-        // The pyramid leaves the 8d bits of each u64 at bit 32-4d; odd d shift
-        // four more to start on a byte boundary.
         let (s, sr) = ((8 - d) as u8, (4 * (d & 1)) as u8);
         let b0 = (32 - 4 * d - sr as usize) / 8;
         t[d][0] = [0xff; 16];
@@ -122,28 +130,13 @@ const fn nat_pack_tabs() -> [[[u8; 16]; 5]; 8] {
 }
 
 #[attune(neon, import_intrinsics)]
-fn ld16(_t: NeonToken, s: &[u8], off: usize) -> uint8x16_t {
-    vld1q_u8(s[off..off + 16].try_into().unwrap())
-}
-
-#[attune(neon, import_intrinsics)]
-fn st16(_t: NeonToken, s: &mut [u8], off: usize, v: uint8x16_t) {
-    vst1q_u8((&mut s[off..off + 16]).try_into().unwrap(), v);
-}
-
-#[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn ld8(_t: NeonToken, s: &[u8], off: usize) -> uint8x8_t {
     vld1_u8(s[off..off + 8].try_into().unwrap())
 }
 
-/// Loads four consecutive vectors with one range proof and the NEON multi-structure load.
 #[attune(neon, import_intrinsics)]
-fn ld64x4(_t: NeonToken, s: &[u8], off: usize) -> uint8x16x4_t {
-    let block: &[u8; 64] = s[off..off + 64].try_into().unwrap();
-    vld1q_u8_x4(block.as_chunks::<16>().0.try_into().unwrap())
-}
-
-#[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn st8(_t: NeonToken, s: &mut [u8], off: usize, v: uint8x8_t) {
     vst1_u8((&mut s[off..off + 8]).try_into().unwrap(), v);
 }
@@ -160,7 +153,7 @@ pub(crate) fn gather_neon(t: NeonToken, ranks: &mut [u8], src: &[u8], s2r: &[u8;
 
 #[attune(wrap, import_intrinsics)]
 fn gather_neon_impl<const EXACT_LEN: usize>(
-    t: NeonToken,
+    _t: NeonToken,
     ranks: &mut [u8],
     src: &[u8],
     s2r: &[u8; 256],
@@ -171,33 +164,12 @@ fn gather_neon_impl<const EXACT_LEN: usize>(
         assert!(src.len() == EXACT_LEN);
         EXACT_LEN
     };
-    // Keep the logical output window, as upstream: the vector loop's end then
-    // proves both input and rank accesses in-bounds.
     let ranks = &mut ranks[..n];
-    let t0 = uint8x16x4_t(
-        ld16(t, s2r, 0),
-        ld16(t, s2r, 16),
-        ld16(t, s2r, 32),
-        ld16(t, s2r, 48),
-    );
-    let t1 = uint8x16x4_t(
-        ld16(t, s2r, 64),
-        ld16(t, s2r, 80),
-        ld16(t, s2r, 96),
-        ld16(t, s2r, 112),
-    );
-    let t2 = uint8x16x4_t(
-        ld16(t, s2r, 128),
-        ld16(t, s2r, 144),
-        ld16(t, s2r, 160),
-        ld16(t, s2r, 176),
-    );
-    let t3 = uint8x16x4_t(
-        ld16(t, s2r, 192),
-        ld16(t, s2r, 208),
-        ld16(t, s2r, 224),
-        ld16(t, s2r, 240),
-    );
+    let s2r_chunks = s2r.as_chunks::<16>().0;
+    let t0 = vld1q_u8_x4(s2r_chunks[0..4].try_into().unwrap());
+    let t1 = vld1q_u8_x4(s2r_chunks[4..8].try_into().unwrap());
+    let t2 = vld1q_u8_x4(s2r_chunks[8..12].try_into().unwrap());
+    let t3 = vld1q_u8_x4(s2r_chunks[12..16].try_into().unwrap());
     let c64 = vdupq_n_u8(64);
     let mut mx = vdupq_n_u8(0);
     let (src64, src_rem) = src.as_chunks::<64>();
@@ -259,6 +231,7 @@ fn gather_neon_impl<const EXACT_LEN: usize>(
 
 /// The partition masks of four vectors, one byte per eight input lanes.
 #[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn masks64(_t: NeonToken, v: uint8x16x4_t, thr: uint8x16_t, w: uint8x16_t) -> uint8x8_t {
     let a = vpaddq_u8(
         vandq_u8(vcgtq_u8(v.0, thr), w),
@@ -273,40 +246,45 @@ fn masks64(_t: NeonToken, v: uint8x16x4_t, thr: uint8x16_t, w: uint8x16_t) -> ui
 }
 
 #[attune(neon, import_intrinsics)]
+#[inline(always)]
 fn mask8(_t: NeonToken, v: uint8x16_t, thr: uint8x16_t, w: uint8x16_t) -> u8 {
     vaddv_u8(vget_low_u8(vandq_u8(vcgtq_u8(v, thr), w)))
 }
 
-/// Compacts/scatters 16 lanes as upstream's P16 primitive and stores the full
-/// vector at both destinations. Junk after either side is overwritten by the
-/// next group or lies in caller-provided slack.
+/// Zero-panic P16 shuffle into fixed 80-byte windows (`off <= 63`, `+ 16 <= 79 < 80`).
 #[attune(neon, import_intrinsics)]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn p16(
-    t: NeonToken,
+fn p16_win(
+    _t: NeonToken,
     v: uint8x16_t,
     m: u64,
     pops: u64,
     rev: uint8x16_t,
-    ranks: &mut [u8],
+    lwin: &mut [u8; 80],
     left_off: usize,
-    right: &mut [u8],
+    rwin: &mut [u8; 80],
     right_off: usize,
 ) {
-    let (m0, m1, pc0) = (
-        usize::from(m as u8),
-        usize::from((m >> 8) as u8),
-        usize::from(pops as u8).min(8),
-    );
-    let a = vld1q_u8(&P16_A[m0]);
-    let b: &[u8; 16] = P16_B[m1][pc0..pc0 + 16].try_into().unwrap();
+    let m0 = usize::from(m as u8);
+    let m1 = usize::from((m >> 8) as u8);
+    // `pops as u8` is in `0..=8`; `& 15` proves `pc0 + 16 <= 31 < 32` with zero csel/panic.
+    let pc0 = usize::from(pops as u8) & 15;
+    let a = vld1q_u8(&P16_A.0[m0]);
+    let b: &[u8; 16] = P16_B.0[m1][pc0..pc0 + 16].try_into().unwrap();
     let x = vqtbl1q_u8(v, vorrq_u8(a, vld1q_u8(b)));
-    st16(t, ranks, left_off, x);
-    st16(t, right, right_off, vqtbl1q_u8(x, rev));
+    let lo = left_off & 63;
+    let ro = right_off & 63;
+    vst1q_u8((&mut lwin[lo..lo + 16]).try_into().unwrap(), x);
+    vst1q_u8(
+        (&mut rwin[ro..ro + 16]).try_into().unwrap(),
+        vqtbl1q_u8(x, rev),
+    );
 }
 
 /// Partitions ranks in place by rank > thr, compacting the right side.
 #[attune(wrap, import_intrinsics)]
+#[inline(never)]
 pub(crate) fn part_full_neon(
     t: NeonToken,
     n: usize,
@@ -315,51 +293,83 @@ pub(crate) fn part_full_neon(
     bm: &mut [u8],
     thr: u8,
 ) -> usize {
+    assert!(n <= super::MAX_BLOCK_SIZE);
+    assert!(n + 64 <= ranks.len());
+    assert!(n + 64 <= right.len());
+    assert!(n.div_ceil(8) + 8 <= bm.len());
     let vt = vdupq_n_u8(thr);
     let w = vld1q_u8(&BIT_WEIGHTS);
     let rev = vcombine_u8(
         vcreate_u8(0x0809_0a0b_0c0d_0e0f),
         vcreate_u8(0x0001_0203_0405_0607),
     );
+    let ones = core::hint::black_box(0x0101_0101_0101_0101u64);
+    let eights = core::hint::black_box(0x0808_0808_0808_0808u64);
     let (mut i, mut nl, mut nr) = (0usize, 0usize, 0usize);
-    while i + 64 <= n {
-        let v = ld64x4(t, ranks, i);
-        let mv = masks64(t, v, vt, w);
-        let m = vget_lane_u64::<0>(vreinterpret_u64_u8(mv));
-        bm[i / 8..i / 8 + 8].copy_from_slice(&m.to_le_bytes());
-        let pops = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(mv)));
-        let pc = pops.wrapping_mul(0x0101_0101_0101_0101);
-        // Both compacted outputs advance contiguously through the 64 ranks of
-        // this step. Whole-vector padding stores therefore stay in one fixed
-        // 64-byte window per side; making those windows explicit turns eight
-        // dynamic global range proofs per step into two.
-        let lwin = &mut ranks[nl..nl + 64];
-        let rwin = &mut right[nr..nr + 64];
-        for (g, x) in [v.0, v.1, v.2, v.3].into_iter().enumerate() {
-            // c is the number of right ranks in previous 16-lane groups of
-            // this step, so 16g-c is the corresponding left-store position.
-            let c = usize::from((pc << 8 >> (16 * g)) as u8).min(16 * g);
-            p16(
+    if ranks.len() >= 80 && right.len() >= 80 {
+        let l_lim64 = ranks.len() - 64;
+        let l_lim80 = ranks.len() - 80;
+        let r_lim80 = right.len() - 80;
+        let steps = n >> 6;
+        let (bm8, _) = bm[..steps * 8].as_chunks_mut::<8>();
+        for b in bm8 {
+            let ii = i.min(l_lim64);
+            let src64: &[u8; 64] = ranks[ii..ii + 64].try_into().unwrap();
+            let v = vld1q_u8_x4(src64.as_chunks::<16>().0.try_into().unwrap());
+            let mv = masks64(t, v, vt, w);
+            let m = vget_lane_u64::<0>(vreinterpret_u64_u8(mv));
+            *b = m.to_le_bytes();
+            let pops = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(mv)));
+            let pc = pops.wrapping_mul(ones);
+            let pc_l = eights.wrapping_sub(pops).wrapping_mul(ones);
+
+            let ll = nl.min(l_lim80);
+            let rr = nr.min(r_lim80);
+            let lwin: &mut [u8; 80] = (&mut ranks[ll..ll + 80]).try_into().unwrap();
+            let rwin: &mut [u8; 80] = (&mut right[rr..rr + 80]).try_into().unwrap();
+
+            p16_win(t, v.0, m, pops, rev, lwin, 0, rwin, 0);
+            p16_win(
                 t,
-                x,
-                m >> (16 * g),
-                pops >> (16 * g),
+                v.1,
+                m >> 16,
+                pops >> 16,
                 rev,
                 lwin,
-                16 * g - c,
+                usize::from((pc_l >> 8) as u8),
                 rwin,
-                c,
+                usize::from((pc >> 8) as u8),
             );
+            p16_win(
+                t,
+                v.2,
+                m >> 32,
+                pops >> 32,
+                rev,
+                lwin,
+                usize::from((pc_l >> 24) as u8),
+                rwin,
+                usize::from((pc >> 24) as u8),
+            );
+            p16_win(
+                t,
+                v.3,
+                m >> 48,
+                pops >> 48,
+                rev,
+                lwin,
+                usize::from((pc_l >> 40) as u8),
+                rwin,
+                usize::from((pc >> 40) as u8),
+            );
+
+            nl += (pc_l >> 56) as usize;
+            nr += (pc >> 56) as usize;
+            i += 64;
         }
-        let tr = (pc >> 56) as usize;
-        nl += 64 - tr;
-        nr += tr;
-        i += 64;
     }
-    // Scalar tail. The vector part has already compacted its left ranks into
-    // ranks[..nl], so continue there directly.
     while i < n {
-        if i % 8 == 0 {
+        if i.is_multiple_of(8) {
             bm[i / 8] = 0;
         }
         let v = ranks[i];
@@ -374,17 +384,19 @@ pub(crate) fn part_full_neon(
     nr
 }
 
-/// Compacts the right ranks of v's low or high eight lanes and stores eight
-/// bytes; the bytes after the compacted prefix are padding overwritten later.
+/// Zero-panic 8-lane right compaction into a fixed 80-byte window (`off & 63`, `+ 8 <= 71 < 80`).
 #[attune(neon, import_intrinsics)]
-fn c8(t: NeonToken, v: uint8x16_t, high: bool, m: u8, right: &mut [u8], off: usize) {
-    let tab = &CTAB[usize::from(high)][usize::from(m)];
+#[inline(always)]
+fn c8_win(_t: NeonToken, v: uint8x16_t, high: bool, m: u8, rwin: &mut [u8; 80], off: usize) {
+    let tab = &CTAB.0[usize::from(high)][usize::from(m)];
     let x = vqtbl1_u8(v, vld1_u8(tab));
-    st8(t, right, off, x);
+    let o = off & 63;
+    vst1_u8((&mut rwin[o..o + 8]).try_into().unwrap(), x);
 }
 
 /// Partitions ranks by rank > thr without compacting the left side.
 #[attune(wrap, import_intrinsics)]
+#[inline(never)]
 pub(crate) fn part_right_neon(
     t: NeonToken,
     n: usize,
@@ -393,39 +405,93 @@ pub(crate) fn part_right_neon(
     bm: &mut [u8],
     thr: u8,
 ) -> usize {
+    assert!(n <= super::MAX_BLOCK_SIZE);
+    assert!(n <= ranks.len());
+    assert!(n + 64 <= right.len());
+    assert!(n.div_ceil(8) + 8 <= bm.len());
     let vt = vdupq_n_u8(thr);
     let w = vld1q_u8(&BIT_WEIGHTS);
+    let ones = core::hint::black_box(0x0101_0101_0101_0101u64);
     let (mut i, mut nr) = (0usize, 0usize);
-    while i + 64 <= n {
-        let v = ld64x4(t, ranks, i);
-        let mv = masks64(t, v, vt, w);
-        let m = vget_lane_u64::<0>(vreinterpret_u64_u8(mv));
-        bm[i / 8..i / 8 + 8].copy_from_slice(&m.to_le_bytes());
-        let pops = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(mv)));
-        let pc = pops.wrapping_mul(0x0101_0101_0101_0101);
-        // As in part_full, one step's compacted right stores and their
-        // overwriteable padding stay inside a fixed 64-byte window.
-        let rwin = &mut right[nr..nr + 64];
-        for (h, x) in [v.0, v.0, v.1, v.1, v.2, v.2, v.3, v.3]
-            .into_iter()
-            .enumerate()
-        {
-            let c = usize::from((pc << 8 >> (8 * h)) as u8).min(8 * h);
-            c8(t, x, h & 1 != 0, (m >> (8 * h)) as u8, rwin, c);
+    if right.len() >= 80 {
+        let r_lim80 = right.len() - 80;
+        let steps = n >> 6;
+        let (r64, _) = ranks[..steps * 64].as_chunks::<64>();
+        let (bm8, _) = bm[..steps * 8].as_chunks_mut::<8>();
+        for (src64, b) in r64.iter().zip(bm8.iter_mut()) {
+            let v = vld1q_u8_x4(src64.as_chunks::<16>().0.try_into().unwrap());
+            let mv = masks64(t, v, vt, w);
+            let m = vget_lane_u64::<0>(vreinterpret_u64_u8(mv));
+            *b = m.to_le_bytes();
+            let pops = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(mv)));
+            let pc = pops.wrapping_mul(ones);
+            let rr = nr.min(r_lim80);
+            let rwin: &mut [u8; 80] = (&mut right[rr..rr + 80]).try_into().unwrap();
+            c8_win(t, v.0, false, m as u8, rwin, 0);
+            c8_win(t, v.0, true, (m >> 8) as u8, rwin, usize::from(pc as u8));
+            c8_win(
+                t,
+                v.1,
+                false,
+                (m >> 16) as u8,
+                rwin,
+                usize::from((pc >> 8) as u8),
+            );
+            c8_win(
+                t,
+                v.1,
+                true,
+                (m >> 24) as u8,
+                rwin,
+                usize::from((pc >> 16) as u8),
+            );
+            c8_win(
+                t,
+                v.2,
+                false,
+                (m >> 32) as u8,
+                rwin,
+                usize::from((pc >> 24) as u8),
+            );
+            c8_win(
+                t,
+                v.2,
+                true,
+                (m >> 40) as u8,
+                rwin,
+                usize::from((pc >> 32) as u8),
+            );
+            c8_win(
+                t,
+                v.3,
+                false,
+                (m >> 48) as u8,
+                rwin,
+                usize::from((pc >> 40) as u8),
+            );
+            c8_win(
+                t,
+                v.3,
+                true,
+                (m >> 56) as u8,
+                rwin,
+                usize::from((pc >> 48) as u8),
+            );
+            nr += (pc >> 56) as usize;
+            i += 64;
         }
-        nr += (pc >> 56) as usize;
-        i += 64;
     }
     while i + 8 <= n {
         let v = vcombine_u8(ld8(t, ranks, i), vdup_n_u8(0));
         let m = mask8(t, v, vt, w);
         bm[i / 8] = m;
-        c8(t, v, false, m, right, nr);
+        let tab = &CTAB.0[0][usize::from(m)];
+        st8(t, right, nr, vqtbl1_u8(v, vld1_u8(tab)));
         nr += m.count_ones() as usize;
         i += 8;
     }
     while i < n {
-        if i % 8 == 0 {
+        if i.is_multiple_of(8) {
             bm[i / 8] = 0;
         }
         let v = ranks[i];
@@ -440,6 +506,7 @@ pub(crate) fn part_right_neon(
 
 /// Writes only the bitmap of ranks and returns the number of right ranks.
 #[attune(wrap, import_intrinsics)]
+#[inline(never)]
 pub(crate) fn part_none_neon(
     t: NeonToken,
     n: usize,
@@ -450,10 +517,13 @@ pub(crate) fn part_none_neon(
     let vt = vdupq_n_u8(thr);
     let w = vld1q_u8(&BIT_WEIGHTS);
     let (mut i, mut nr) = (0usize, 0usize);
-    while i + 64 <= n {
-        let v = ld64x4(t, ranks, i);
+    let steps = n >> 6;
+    let (r64, _) = ranks[..steps * 64].as_chunks::<64>();
+    let (bm8, _) = bm[..steps * 8].as_chunks_mut::<8>();
+    for (src64, b) in r64.iter().zip(bm8.iter_mut()) {
+        let v = vld1q_u8_x4(src64.as_chunks::<16>().0.try_into().unwrap());
         let mv = masks64(t, v, vt, w);
-        vst1_u8((&mut bm[i / 8..i / 8 + 8]).try_into().unwrap(), mv);
+        vst1_u8(b, mv);
         nr += usize::from(vaddlv_u8(vcnt_u8(mv)));
         i += 64;
     }
@@ -465,7 +535,7 @@ pub(crate) fn part_none_neon(
         i += 8;
     }
     while i < n {
-        if i % 8 == 0 {
+        if i.is_multiple_of(8) {
             bm[i / 8] = 0;
         }
         let g = usize::from(ranks[i] > thr);
@@ -485,42 +555,74 @@ macro_rules! sli {
     }};
 }
 
-/// The vertical pack block loop. `f` builds D bitplane columns from eight rows.
-/// Lane count is specialized at the two sizes PivCo uses so LLVM sees the
-/// fixed 128/512-byte input and output blocks instead of proving every affine
-/// index anew.
+/// Zero-panic specialized vertical pack loop (`QN = 4` for 64-lane V512, `QN = 1` for 16-lane V128;
+/// `IB = 8 * QN`, `OB = D * QN`).
 #[attune(neon, import_intrinsics)]
-fn vp_loop<const D: usize>(
-    t: NeonToken,
+#[inline(never)]
+fn vp_loop_d<const D: usize, const QN: usize, const IB: usize, const OB: usize>(
+    _t: NeonToken,
     dst: &mut [u8],
     ranks: &[u8],
-    n: usize,
-    ln: usize,
-    base: uint8x16_t,
-    f: impl Fn([uint8x16_t; 8]) -> [uint8x16_t; D],
+    base: u8,
 ) {
-    debug_assert_eq!(n % (8 * ln), 0);
-    if ln == 64 {
-        vp_loop_impl::<D, 64>(t, dst, ranks, base, &f);
-    } else {
-        debug_assert_eq!(ln, 16);
-        vp_loop_impl::<D, 16>(t, dst, ranks, base, &f);
-    }
-}
-
-#[attune(neon, import_intrinsics)]
-fn vp_loop_impl<const D: usize, const LN: usize>(
-    t: NeonToken,
-    dst: &mut [u8],
-    ranks: &[u8],
-    base: uint8x16_t,
-    f: impl Fn([uint8x16_t; 8]) -> [uint8x16_t; D],
-) {
-    for (block, dblock) in ranks.chunks_exact(8 * LN).zip(dst.chunks_exact_mut(D * LN)) {
-        for g in (0..LN).step_by(16) {
-            let v = core::array::from_fn(|s| vsubq_u8(ld16(t, block, g + s * LN), base));
-            for (j, c) in f(v).into_iter().enumerate() {
-                st16(t, dblock, g + j * LN, c);
+    let b = vdupq_n_u8(base);
+    let (in16, _) = ranks.as_chunks::<16>();
+    let (out16, _) = dst.as_chunks_mut::<16>();
+    let (in_blks, _) = in16.as_chunks::<IB>();
+    let (out_blks, _) = out16.as_chunks_mut::<OB>();
+    for (ib, ob) in in_blks.iter().zip(out_blks.iter_mut()) {
+        for q in 0..QN {
+            let v0 = vsubq_u8(vld1q_u8(&ib[q]), b);
+            let v1 = vsubq_u8(vld1q_u8(&ib[QN + q]), b);
+            let v2 = vsubq_u8(vld1q_u8(&ib[2 * QN + q]), b);
+            let v3 = vsubq_u8(vld1q_u8(&ib[3 * QN + q]), b);
+            let v4 = vsubq_u8(vld1q_u8(&ib[4 * QN + q]), b);
+            let v5 = vsubq_u8(vld1q_u8(&ib[5 * QN + q]), b);
+            let v6 = vsubq_u8(vld1q_u8(&ib[6 * QN + q]), b);
+            let v7 = vsubq_u8(vld1q_u8(&ib[7 * QN + q]), b);
+            match D {
+                2 => {
+                    vst1q_u8(&mut ob[q], sli!(v0, 2: v1, 4: v2, 6: v3));
+                    vst1q_u8(&mut ob[QN + q], sli!(v4, 2: v5, 4: v6, 6: v7));
+                }
+                3 => {
+                    vst1q_u8(&mut ob[q], sli!(v0, 3: v1, 6: v2));
+                    vst1q_u8(
+                        &mut ob[QN + q],
+                        sli!(vshrq_n_u8::<2>(v2), 1: v3, 4: v4, 7: v5),
+                    );
+                    vst1q_u8(&mut ob[2 * QN + q], sli!(vshrq_n_u8::<1>(v5), 2: v6, 5: v7));
+                }
+                4 => {
+                    vst1q_u8(&mut ob[q], sli!(v0, 4: v1));
+                    vst1q_u8(&mut ob[QN + q], sli!(v2, 4: v3));
+                    vst1q_u8(&mut ob[2 * QN + q], sli!(v4, 4: v5));
+                    vst1q_u8(&mut ob[3 * QN + q], sli!(v6, 4: v7));
+                }
+                5 => {
+                    vst1q_u8(&mut ob[q], sli!(v0, 5: v1));
+                    vst1q_u8(&mut ob[QN + q], sli!(vshrq_n_u8::<3>(v1), 2: v2, 7: v3));
+                    vst1q_u8(&mut ob[2 * QN + q], sli!(vshrq_n_u8::<1>(v3), 4: v4));
+                    vst1q_u8(&mut ob[3 * QN + q], sli!(vshrq_n_u8::<4>(v4), 1: v5, 6: v6));
+                    vst1q_u8(&mut ob[4 * QN + q], sli!(vshrq_n_u8::<2>(v6), 3: v7));
+                }
+                6 => {
+                    vst1q_u8(&mut ob[q], sli!(v0, 6: v1));
+                    vst1q_u8(&mut ob[QN + q], sli!(vshrq_n_u8::<2>(v1), 4: v2));
+                    vst1q_u8(&mut ob[2 * QN + q], sli!(vshrq_n_u8::<4>(v2), 2: v3));
+                    vst1q_u8(&mut ob[3 * QN + q], sli!(v4, 6: v5));
+                    vst1q_u8(&mut ob[4 * QN + q], sli!(vshrq_n_u8::<2>(v5), 4: v6));
+                    vst1q_u8(&mut ob[5 * QN + q], sli!(vshrq_n_u8::<4>(v6), 2: v7));
+                }
+                _ => {
+                    vst1q_u8(&mut ob[q], sli!(v0, 7: v1));
+                    vst1q_u8(&mut ob[QN + q], sli!(vshrq_n_u8::<1>(v1), 6: v2));
+                    vst1q_u8(&mut ob[2 * QN + q], sli!(vshrq_n_u8::<2>(v2), 5: v3));
+                    vst1q_u8(&mut ob[3 * QN + q], sli!(vshrq_n_u8::<3>(v3), 4: v4));
+                    vst1q_u8(&mut ob[4 * QN + q], sli!(vshrq_n_u8::<4>(v4), 3: v5));
+                    vst1q_u8(&mut ob[5 * QN + q], sli!(vshrq_n_u8::<5>(v5), 2: v6));
+                    vst1q_u8(&mut ob[6 * QN + q], sli!(vshrq_n_u8::<6>(v6), 1: v7));
+                }
             }
         }
     }
@@ -537,109 +639,90 @@ pub(crate) fn vert_pack_neon(
     d: u8,
     base: u8,
 ) {
-    let b = vdupq_n_u8(base);
-    match d {
-        2 => vp_loop::<2>(t, dst, ranks, n, ln, b, |v| {
-            [
-                sli!(v[0], 2: v[1], 4: v[2], 6: v[3]),
-                sli!(v[4], 2: v[5], 4: v[6], 6: v[7]),
-            ]
-        }),
-        3 => vp_loop::<3>(t, dst, ranks, n, ln, b, |v| {
-            [
-                sli!(v[0], 3: v[1], 6: v[2]),
-                sli!(vshrq_n_u8::<2>(v[2]), 1: v[3], 4: v[4], 7: v[5]),
-                sli!(vshrq_n_u8::<1>(v[5]), 2: v[6], 5: v[7]),
-            ]
-        }),
-        4 => vp_loop::<4>(t, dst, ranks, n, ln, b, |v| {
-            [
-                sli!(v[0], 4: v[1]),
-                sli!(v[2], 4: v[3]),
-                sli!(v[4], 4: v[5]),
-                sli!(v[6], 4: v[7]),
-            ]
-        }),
-        5 => vp_loop::<5>(t, dst, ranks, n, ln, b, |v| {
-            [
-                sli!(v[0], 5: v[1]),
-                sli!(vshrq_n_u8::<3>(v[1]), 2: v[2], 7: v[3]),
-                sli!(vshrq_n_u8::<1>(v[3]), 4: v[4]),
-                sli!(vshrq_n_u8::<4>(v[4]), 1: v[5], 6: v[6]),
-                sli!(vshrq_n_u8::<2>(v[6]), 3: v[7]),
-            ]
-        }),
-        6 => vp_loop::<6>(t, dst, ranks, n, ln, b, |v| {
-            [
-                sli!(v[0], 6: v[1]),
-                sli!(vshrq_n_u8::<2>(v[1]), 4: v[2]),
-                sli!(vshrq_n_u8::<4>(v[2]), 2: v[3]),
-                sli!(v[4], 6: v[5]),
-                sli!(vshrq_n_u8::<2>(v[5]), 4: v[6]),
-                sli!(vshrq_n_u8::<4>(v[6]), 2: v[7]),
-            ]
-        }),
-        _ => vp_loop::<7>(t, dst, ranks, n, ln, b, |v| {
-            [
-                sli!(v[0], 7: v[1]),
-                sli!(vshrq_n_u8::<1>(v[1]), 6: v[2]),
-                sli!(vshrq_n_u8::<2>(v[2]), 5: v[3]),
-                sli!(vshrq_n_u8::<3>(v[3]), 4: v[4]),
-                sli!(vshrq_n_u8::<4>(v[4]), 3: v[5]),
-                sli!(vshrq_n_u8::<5>(v[5]), 2: v[6]),
-                sli!(vshrq_n_u8::<6>(v[6]), 1: v[7]),
-            ]
-        }),
+    debug_assert_eq!(n % (8 * ln), 0);
+    let wide = ln == 64;
+    match (d, wide) {
+        (2, true) => vp_loop_d::<2, 4, 32, 8>(t, dst, ranks, base),
+        (3, true) => vp_loop_d::<3, 4, 32, 12>(t, dst, ranks, base),
+        (4, true) => vp_loop_d::<4, 4, 32, 16>(t, dst, ranks, base),
+        (5, true) => vp_loop_d::<5, 4, 32, 20>(t, dst, ranks, base),
+        (6, true) => vp_loop_d::<6, 4, 32, 24>(t, dst, ranks, base),
+        (_, true) => vp_loop_d::<7, 4, 32, 28>(t, dst, ranks, base),
+        (2, false) => vp_loop_d::<2, 1, 8, 2>(t, dst, ranks, base),
+        (3, false) => vp_loop_d::<3, 1, 8, 3>(t, dst, ranks, base),
+        (4, false) => vp_loop_d::<4, 1, 8, 4>(t, dst, ranks, base),
+        (5, false) => vp_loop_d::<5, 1, 8, 5>(t, dst, ranks, base),
+        (6, false) => vp_loop_d::<6, 1, 8, 6>(t, dst, ranks, base),
+        (_, false) => vp_loop_d::<7, 1, 8, 7>(t, dst, ranks, base),
     }
 }
 
 /// Vector natural packing. Returns the number of input codes completed.
 #[attune(neon, import_intrinsics)]
-fn nat_pack_neon_kernel(t: NeonToken, dst: &mut [u8], ranks: &[u8], d: u8, base: u8) -> usize {
+#[inline(never)]
+fn nat_pack_neon_kernel(_t: NeonToken, dst: &mut [u8], ranks: &[u8], d: u8, base: u8) -> usize {
     let n = ranks.len();
     let b = vdupq_n_u8(base);
-    let mut left = n;
-    let (mut si, mut di, mut dst_len) = (0usize, 0usize, dst.len());
     if d == 8 {
-        while left >= 64 {
-            for k in 0..4 {
-                st16(
-                    t,
-                    dst,
-                    di + 16 * k,
-                    vsubq_u8(ld16(t, ranks, si + 16 * k), b),
-                );
-            }
-            si += 64;
-            di += 64;
-            left -= 64;
+        let (r64, r_rem) = ranks.as_chunks::<64>();
+        let (d64, d_rem) = dst[..n].as_chunks_mut::<64>();
+        for (s, o) in r64.iter().zip(d64.iter_mut()) {
+            let v = vld1q_u8_x4(s.as_chunks::<16>().0.try_into().unwrap());
+            vst1q_u8_x4(
+                o.as_chunks_mut::<16>().0.try_into().unwrap(),
+                uint8x16x4_t(
+                    vsubq_u8(v.0, b),
+                    vsubq_u8(v.1, b),
+                    vsubq_u8(v.2, b),
+                    vsubq_u8(v.3, b),
+                ),
+            );
         }
-        while left >= 16 {
-            st16(t, dst, di, vsubq_u8(ld16(t, ranks, si), b));
-            si += 16;
-            di += 16;
-            left -= 16;
+        let (r16, _) = r_rem.as_chunks::<16>();
+        let (d16, _) = d_rem.as_chunks_mut::<16>();
+        for (s, o) in r16.iter().zip(d16.iter_mut()) {
+            vst1q_u8(o, vsubq_u8(vld1q_u8(s), b));
         }
-        return n - left;
+        return r64.len() * 64 + r16.len() * 16;
     }
-    let tb = vld1q_u8(&NAT_PACK_TAB[usize::from(d)][0]);
-    let s8 = vreinterpretq_s8_u8(vld1q_u8(&NAT_PACK_TAB[usize::from(d)][1]));
-    let s16 = vreinterpretq_s16_u8(vld1q_u8(&NAT_PACK_TAB[usize::from(d)][2]));
-    let s32 = vreinterpretq_s32_u8(vld1q_u8(&NAT_PACK_TAB[usize::from(d)][3]));
-    let s64 = vreinterpretq_s64_u8(vld1q_u8(&NAT_PACK_TAB[usize::from(d)][4]));
-    let w = 2 * usize::from(d);
-    while left >= 16 && dst_len >= 16 {
-        let v = vshlq_u8(vsubq_u8(ld16(t, ranks, si), b), s8);
+    if d == 4 {
+        let (r16, _) = ranks.as_chunks::<16>();
+        let (d8, _) = dst.as_chunks_mut::<8>();
+        let pairs = r16.len().min(d8.len());
+        for (s, o) in r16[..pairs].iter().zip(d8[..pairs].iter_mut()) {
+            let v = vsubq_u8(vld1q_u8(s), b);
+            let lo = vuzp1_u8(vget_low_u8(v), vget_high_u8(v));
+            let hi = vuzp2_u8(vget_low_u8(v), vget_high_u8(v));
+            vst1_u8(o, vsli_n_u8::<4>(lo, hi));
+        }
+        return pairs * 16;
+    }
+    let du = usize::from(d);
+    let tb = vld1q_u8(&NAT_PACK_TAB.0[du][0]);
+    let s8 = vreinterpretq_s8_u8(vld1q_u8(&NAT_PACK_TAB.0[du][1]));
+    let s16 = vreinterpretq_s16_u8(vld1q_u8(&NAT_PACK_TAB.0[du][2]));
+    let s32 = vreinterpretq_s32_u8(vld1q_u8(&NAT_PACK_TAB.0[du][3]));
+    let s64 = vreinterpretq_s64_u8(vld1q_u8(&NAT_PACK_TAB.0[du][4]));
+    let w = 2 * du;
+    let (r16, _) = ranks.as_chunks::<16>();
+    let max_steps = if dst.len() >= 16 {
+        ((dst.len() - 16) / w + 1).min(r16.len())
+    } else {
+        0
+    };
+    let mut di = 0usize;
+    for s in &r16[..max_steps] {
+        let v = vshlq_u8(vsubq_u8(vld1q_u8(s), b), s8);
         let v = vshlq_u16(vreinterpretq_u16_u8(v), s16);
         let v = vshlq_u32(vreinterpretq_u32_u16(v), s32);
         let v = vshlq_u64(vreinterpretq_u64_u32(v), s64);
-        st16(t, dst, di, vqtbl1q_u8(vreinterpretq_u8_u64(v), tb));
-        si += 16;
+        vst1q_u8(
+            (&mut dst[di..di + 16]).try_into().unwrap(),
+            vqtbl1q_u8(vreinterpretq_u8_u64(v), tb),
+        );
         di += w;
-        dst_len -= w;
-        left -= 16;
     }
-    n - left
+    max_steps * 16
 }
 
 /// Scalar natural packing tail, identical to the portable encoder.
