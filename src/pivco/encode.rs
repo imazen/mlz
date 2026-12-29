@@ -23,7 +23,8 @@ use alloc::vec::Vec;
     feature = "simd",
     any(
         all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_arch = "aarch64", target_endian = "little")
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )
 ))]
 use archmage::SimdToken;
@@ -72,6 +73,8 @@ enum EncTier {
     Avx512(archmage::X64V4xToken),
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
     Neon(archmage::NeonToken),
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    Wasm128(archmage::Wasm128Token),
 }
 
 fn select_enc_tier() -> EncTier {
@@ -86,6 +89,10 @@ fn select_enc_tier() -> EncTier {
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
     if let Some(tok) = archmage::NeonToken::summon() {
         return EncTier::Neon(tok);
+    }
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(tok) = archmage::Wasm128Token::summon() {
+        return EncTier::Wasm128(tok);
     }
     EncTier::Scalar
 }
@@ -351,6 +358,8 @@ impl Encoder {
             EncTier::Avx2(tok) => super::simd_x86_enc_avx2::gather_avx2(tok, ranks, src, &t.s2r),
             #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
             EncTier::Neon(tok) => super::simd_neon_encode::gather_neon(tok, ranks, src, &t.s2r),
+            #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+            EncTier::Wasm128(tok) => super::simd_wasm_encode::gather_wasm(tok, ranks, src, &t.s2r),
             EncTier::Scalar => {
                 let mut mx = 0u8;
                 for (r, &s) in ranks.iter_mut().zip(src) {
@@ -427,6 +436,10 @@ impl EncWalk<'_> {
                 EncTier::Neon(tok) => {
                     super::simd_neon_encode::pack_neon(tok, dst, &ranks[..n], d, r.param)
                 }
+                #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+                EncTier::Wasm128(tok) => {
+                    super::simd_wasm_encode::pack_wasm(tok, dst, &ranks[..n], d, r.param)
+                }
                 EncTier::Scalar => pack_safe(dst, &ranks[..n], d, r.param),
             }
             self.pos += tb;
@@ -474,6 +487,18 @@ impl EncWalk<'_> {
             #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
             (_, EncTier::Neon(tok)) => {
                 super::simd_neon_encode::part_full_neon(tok, n, ranks, tmp, bm, r.param)
+            }
+            #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+            (KIND_BOTH, EncTier::Wasm128(tok)) => {
+                super::simd_wasm_encode::part_none_wasm(tok, n, ranks, bm, r.param)
+            }
+            #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+            (KIND_LEAF_LEFT, EncTier::Wasm128(tok)) => {
+                super::simd_wasm_encode::part_right_wasm(tok, n, ranks, tmp, bm, r.param)
+            }
+            #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+            (_, EncTier::Wasm128(tok)) => {
+                super::simd_wasm_encode::part_full_wasm(tok, n, ranks, tmp, bm, r.param)
             }
             (KIND_BOTH, EncTier::Scalar) => part_none_safe(n, ranks, bm, r.param),
             (KIND_LEAF_LEFT, EncTier::Scalar) => part_right_safe(n, ranks, tmp, bm, r.param),

@@ -55,6 +55,13 @@ mod simd_neon_encode;
 ))]
 mod simd_wasm;
 #[cfg(all(
+    feature = "encode-pivco",
+    feature = "simd",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+mod simd_wasm_encode;
+#[cfg(all(
     feature = "decode-pivco",
     feature = "simd",
     target_arch = "x86_64",
