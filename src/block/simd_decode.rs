@@ -580,7 +580,7 @@ impl Lits {
         if let Some(&r) = self.stored.get(self.run)
             && r.at <= a
             && b <= r.at + r.n
-            && r.off + (b - r.at) + PAD <= sec.len()
+            && r.off + (b - r.at) + LIT_WIN_SLACK <= sec.len()
         {
             return (&sec[r.off..], r.at);
         }

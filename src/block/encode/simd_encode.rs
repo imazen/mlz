@@ -897,13 +897,8 @@ impl<'a> Encoder<'a> {
     fn delta_lits(&mut self, lits: &[u8], rep: usize) {
         let n = self.n_lits;
         let s = &mut *self.s;
-        s.buf[n..n + lits.len()].copy_from_slice(lits);
         self.n_lits += lits.len();
         self.op_lits = self.n_lits;
-        let dl = &mut s.buf[self.dlits + n..self.dlits + self.n_lits];
-        if self.delta_div > 0 {
-            dl.copy_from_slice(lits);
-        }
         // The no-overlap flag raises the references to 32 (SPEC_SIMD.md 4.5), so a chunk that
         // doesn't can't have it.
         let mut r = rep.min(self.pos);
@@ -913,21 +908,48 @@ impl<'a> Encoder<'a> {
         } else if r != raised {
             self.delta_short = true;
         }
-        if r == 0 {
-            return;
-        }
-        let (dl, rf) = (
-            &mut dl[..lits.len().min(MAX_LEN)],
-            &self.src[self.pos - r..],
-        );
-        if r >= MAX_LEN {
-            for (d, &b) in dl.iter_mut().zip(rf) {
-                *d = d.wrapping_sub(b);
+        if self.delta_div > 0 {
+            s.buf[n..n + lits.len()].copy_from_slice(lits);
+            let dl = &mut s.buf[self.dlits + n..self.dlits + self.n_lits];
+            if r == 0 {
+                dl.copy_from_slice(lits);
+                return;
+            }
+            let head = lits.len().min(MAX_LEN);
+            let rf = &self.src[self.pos - r..];
+            if r >= MAX_LEN {
+                for ((d, &l), &b) in dl[..head].iter_mut().zip(&lits[..head]).zip(rf) {
+                    *d = l.wrapping_sub(b);
+                }
+            } else {
+                for (j, (d, &l)) in dl[..head].iter_mut().zip(&lits[..head]).enumerate() {
+                    *d = l.wrapping_sub(rf[j % r]);
+                }
+            }
+            if head < lits.len() {
+                dl[head..].copy_from_slice(&lits[head..]);
             }
             return;
         }
-        for (j, d) in dl.iter_mut().enumerate() {
-            *d = d.wrapping_sub(rf[j % r]);
+        // Delta-only path (`self.dlits == 0`): write subtracted prefix directly in one pass.
+        let dl = &mut s.buf[n..n + lits.len()];
+        if r == 0 {
+            dl.copy_from_slice(lits);
+            return;
+        }
+        let head = lits.len().min(MAX_LEN);
+        let rf = &self.src[self.pos - r..];
+        if r >= MAX_LEN {
+            for ((d, &l), &b) in dl[..head].iter_mut().zip(&lits[..head]).zip(rf) {
+                *d = l.wrapping_sub(b);
+            }
+        } else {
+            for (j, (d, &l)) in dl[..head].iter_mut().zip(&lits[..head]).enumerate() {
+                *d = l.wrapping_sub(rf[j % r]);
+            }
+        }
+        if head < lits.len() {
+            dl[head..].copy_from_slice(&lits[head..]);
         }
     }
 

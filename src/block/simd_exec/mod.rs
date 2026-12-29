@@ -71,23 +71,11 @@ pub(super) static OFF_TAB_NEON: [u64; 256] = {
     t
 };
 
-#[cfg(all(
-    feature = "simd",
-    any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )
-))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
 #[repr(align(64))]
 pub(super) struct PermTabNeon(pub(super) [[u8; 32]; 64]);
 
-#[cfg(all(
-    feature = "simd",
-    any(
-        all(target_arch = "aarch64", target_endian = "little"),
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )
-))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
 pub(super) static PERM_TAB_NEON: PermTabNeon = {
     let mut t = [[0u8; 32]; 64];
     let mut r = 2usize;
@@ -202,14 +190,33 @@ impl Tier {
             },
             #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
             Tier::Wasm128(tok) => {
-                if c.delta {
-                    wasm::exec_batch_wasm::<true>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, false, st,
-                    );
+                use wasm::{ESC_DIRECT, ESC_NONE, ESC_SWAR, exec_batch_wasm};
+                let esc_mode = if c.n_esc == 0 {
+                    ESC_NONE
+                } else if c.n_esc * 8 >= c.n_tok {
+                    ESC_DIRECT
                 } else {
-                    wasm::exec_batch_wasm::<false>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, false, st,
-                    );
+                    ESC_SWAR
+                };
+                match (c.delta, esc_mode) {
+                    (true, ESC_NONE) => exec_batch_wasm::<true, false, ESC_NONE>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
+                    ),
+                    (true, ESC_SWAR) => exec_batch_wasm::<true, false, ESC_SWAR>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
+                    ),
+                    (true, _) => exec_batch_wasm::<true, false, ESC_DIRECT>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
+                    ),
+                    (false, ESC_NONE) => exec_batch_wasm::<false, false, ESC_NONE>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
+                    ),
+                    (false, ESC_SWAR) => exec_batch_wasm::<false, false, ESC_SWAR>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
+                    ),
+                    (false, _) => exec_batch_wasm::<false, false, ESC_DIRECT>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
+                    ),
                 }
             }
             Tier::Portable => exec_go(dst, lits, c, n, st),
@@ -301,14 +308,33 @@ impl Tier {
             },
             #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
             Tier::Wasm128(tok) => {
-                if c.delta {
-                    wasm::exec_batch_wasm::<true>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, true, st,
-                    );
+                use wasm::{ESC_DIRECT, ESC_NONE, ESC_SWAR, exec_batch_wasm};
+                let esc_mode = if c.n_esc == 0 {
+                    ESC_NONE
+                } else if c.n_esc * 8 >= c.n_tok {
+                    ESC_DIRECT
                 } else {
-                    wasm::exec_batch_wasm::<false>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, true, st,
-                    );
+                    ESC_SWAR
+                };
+                match (c.delta, esc_mode) {
+                    (true, ESC_NONE) => exec_batch_wasm::<true, true, ESC_NONE>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
+                    ),
+                    (true, ESC_SWAR) => exec_batch_wasm::<true, true, ESC_SWAR>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
+                    ),
+                    (true, _) => exec_batch_wasm::<true, true, ESC_DIRECT>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
+                    ),
+                    (false, ESC_NONE) => exec_batch_wasm::<false, true, ESC_NONE>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
+                    ),
+                    (false, ESC_SWAR) => exec_batch_wasm::<false, true, ESC_SWAR>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
+                    ),
+                    (false, _) => exec_batch_wasm::<false, true, ESC_DIRECT>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
+                    ),
                 }
             }
             Tier::Portable => exec_flat_go(dst, lits, c, k0, k, cur, st),
