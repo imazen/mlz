@@ -1362,24 +1362,6 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
         } else {
             _mm512_storeu_si512(&mut x.ll, l_vec);
             _mm512_storeu_si512(&mut x.ml, ml_vec);
-            if wide && l_at + WIN4K > lits.len() {
-                _mm512_storeu_si512(
-                    <&mut [u16; 32]>::try_from(&mut x.llw[0..32]).unwrap(),
-                    _mm512_cvtepu8_epi16(_mm512_castsi512_si256(l_vec)),
-                );
-                _mm512_storeu_si512(
-                    <&mut [u16; 32]>::try_from(&mut x.llw[32..64]).unwrap(),
-                    _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(l_vec)),
-                );
-                _mm512_storeu_si512(
-                    <&mut [u16; 32]>::try_from(&mut x.mlw[0..32]).unwrap(),
-                    _mm512_cvtepu8_epi16(_mm512_castsi512_si256(ml_vec)),
-                );
-                _mm512_storeu_si512(
-                    <&mut [u16; 32]>::try_from(&mut x.mlw[32..64]).unwrap(),
-                    _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(ml_vec)),
-                );
-            }
             let base_out =
                 _mm512_reduce_add_epi64(_mm512_sad_epu8(_mm512_add_epi8(l_vec, ml_vec), zero))
                     as usize;
@@ -1579,6 +1561,14 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 let (nd, lr) = copy_clamp_wide_nopat_v4x(t, dst, l_win, &x, m, d);
                 d = nd;
                 l_at += lr;
+            } else if batch_no_esc {
+                let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC_NONE>(
+                    t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
+                );
+                d = nd;
+                l_at = nl_at;
+                last = nlast;
+                gi = ngi;
             } else {
                 let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC>(
                     t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
@@ -1588,6 +1578,14 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 last = nlast;
                 gi = ngi;
             }
+        } else if batch_no_esc {
+            let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC_NONE>(
+                t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
+            );
+            d = nd;
+            l_at = nl_at;
+            last = nlast;
+            gi = ngi;
         } else {
             let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC>(
                 t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],

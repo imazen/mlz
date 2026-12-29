@@ -285,3 +285,76 @@ fn simd_large_window_wide_and_delta_parity() {
     );
     assert!(report.permutations_run >= 1);
 }
+
+#[test]
+fn simd_small_wide_escape_noesc_batch_fallback_parity() {
+    // Regression: when a chunk has high escape density (`n_esc * 8 >= n_tok`, selecting
+    // `ESC_WIDE` on AVX-512) and a small or split batch has zero escapes (`batch_no_esc`),
+    // `copy_fallback_v4x` must read `x.ll`/`x.ml` (`ESC_NONE`), not unpopulated `x.llw`/`x.mlw`.
+    const WIRE_37B: [u8; 37] = [
+        0x00, 0xc8, 0x82, 0x80, 0x08, 0x00, 0x7a, 0x82, 0x84, 0x0a, 0x01, 0x06, 0x01, 0x18, 0xde,
+        0x00, 0x00, 0x18, 0x10, 0x18, 0x08, 0x08, 0x06, 0x00, 0xf0, 0xff, 0xff, 0x2a, 0x00, 0x00,
+        0x2a, 0x00, 0x00, 0x01, 0x58, 0x01, 0x11,
+    ];
+
+    // Also build a multi-batch block whose first batch has escapes (populating `x.llw`/`x.mlw`)
+    // followed by an escape-free small tail/fallback batch, plus a tiny highly-repetitive block.
+    let mut small_rep = vec![0x2au8; 328];
+    small_rep[0..4].copy_from_slice(&[0x00, 0xf0, 0xff, 0xff]);
+    let opts = mlz::SimdOptions::new()
+        .with_shape_tables(true)
+        .with_op_cost_clamped(2)
+        .with_tight_chunk_limit(true);
+    let wire_small = BlockEncoder::new(Level::SmallestSimd)
+        .with_simd_options(opts)
+        .encode_to_vec(&small_rep, None)
+        .unwrap();
+
+    let mut mixed = Vec::with_capacity(9_000);
+    for r in 0..20usize {
+        mixed.extend(core::iter::repeat_n((r * 17) as u8, 260));
+    }
+    for i in 0..3_800usize {
+        mixed.push(((i & 15) ^ (i >> 7)) as u8);
+    }
+    let wire_mixed = BlockEncoder::new(Level::SmallestSimd)
+        .with_simd_options(opts)
+        .encode_to_vec(&mixed, None)
+        .unwrap();
+    let wire_mixed_delta = BlockEncoder::new(Level::BalancedSimd)
+        .with_simd_options(mlz::SimdOptions::new().with_delta_literals(true))
+        .encode_to_vec(&mixed, None)
+        .unwrap();
+
+    let mut expected_37b: Option<Vec<u8>> = None;
+    let report = archmage::testing::for_each_token_permutation(
+        archmage::testing::CompileTimePolicy::Warn,
+        |perm| {
+            let mut dec = SimdBlockDecoder::new();
+            let got_37b = dec
+                .decode_to_vec(&WIRE_37B, None)
+                .unwrap_or_else(|e| panic!("WIRE_37B failed on {perm}: {e}"));
+            assert_eq!(got_37b.len(), 328);
+            match &expected_37b {
+                None => expected_37b = Some(got_37b),
+                Some(want) => assert_eq!(&got_37b, want, "WIRE_37B diverged on {perm}"),
+            }
+
+            let got_small = dec
+                .decode_to_vec(&wire_small, None)
+                .unwrap_or_else(|e| panic!("small_rep failed on {perm}: {e}"));
+            assert_eq!(got_small, small_rep, "small_rep diverged on {perm}");
+
+            let got_mixed = dec
+                .decode_to_vec(&wire_mixed, None)
+                .unwrap_or_else(|e| panic!("mixed failed on {perm}: {e}"));
+            assert_eq!(got_mixed, mixed, "mixed diverged on {perm}");
+
+            let got_delta = dec
+                .decode_to_vec(&wire_mixed_delta, None)
+                .unwrap_or_else(|e| panic!("mixed_delta failed on {perm}: {e}"));
+            assert_eq!(got_delta, mixed, "mixed_delta diverged on {perm}");
+        },
+    );
+    assert!(report.permutations_run >= 1);
+}
