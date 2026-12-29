@@ -175,7 +175,7 @@ pub(super) fn off_stats_v4x(_t: X64V4xToken, b: &[u8]) -> (usize, usize, bool) {
 /// 2x unrolled and inlined so `exec_v4x` keeps all 15 ZMM constants live across batches
 /// without `vzeroupper` or stack spills (~17.5 instructions/op, zero inner branches).
 #[attune(v4x, import_intrinsics)]
-#[inline(always)]
+#[inline]
 fn copy_win_fast_v4x<const WIN: usize, const DMASK: usize>(
     _t: X64V4xToken,
     d_win: &mut [u8; WIN],
@@ -276,7 +276,7 @@ fn copy_win_fast_chk_v4x<const WIN: usize, const DMASK: usize>(
 /// Wide-escape (`ESC_WIDE`), non-DELTA, no-pattern, `llw <= 64`, `mlw <= 64` 64-byte ZMM
 /// windowed copy kernel. 2x unrolled, zero inner branches, zero bounds checks!
 #[attune(v4x, import_intrinsics)]
-#[inline(always)]
+#[inline]
 fn copy_win_wide_fast_v4x<const WIN: usize, const DMASK: usize, const CHECK: bool>(
     _t: X64V4xToken,
     d_win: &mut [u8; WIN],
@@ -334,7 +334,7 @@ fn copy_win_wide_fast_v4x<const WIN: usize, const DMASK: usize, const CHECK: boo
 /// Straight-line `ml > 64` tail (max MinLZ match length is `33 + 255 = 288 <= 4*64 + 32`) avoids
 /// loop/spill overhead; `CHECK` handles `b == 0 && max_off > d_start` inside `WIN64K`/`WIN512K`.
 #[attune(v4x, import_intrinsics)]
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn copy_win_wide_nopat_v4x<const WIN: usize, const DMASK: usize, const CHECK: bool>(
     _t: X64V4xToken,
