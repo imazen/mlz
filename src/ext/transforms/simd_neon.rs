@@ -259,7 +259,6 @@ pub(super) fn bss8_decode_neon(_t: NeonToken, planes: [&[u8]; 8], dst: &mut [u8]
 
 #[attune(wrap, import_intrinsics)]
 pub(super) fn zsplit_bf16_neon(_t: NeonToken, src: &[u8], exp: &mut [u8], sm: &mut [u8]) -> usize {
-    let m7f = vdupq_n_u8(0x7F);
     let m80 = vdupq_n_u8(0x80);
     let n = exp.len() & !15;
     let (s_pairs, _) = src[..n * 2].as_chunks::<16>().0.as_chunks::<2>();
@@ -270,16 +269,14 @@ pub(super) fn zsplit_bf16_neon(_t: NeonToken, src: &[u8], exp: &mut [u8], sm: &m
         let b = vld1q_u8(sb);
         let lo = vuzp1q_u8(a, b);
         let hi = vuzp2q_u8(a, b);
-        vst1q_u8(e, vorrq_u8(vshlq_n_u8::<1>(hi), vshrq_n_u8::<7>(lo)));
-        vst1q_u8(s, vorrq_u8(vandq_u8(hi, m80), vandq_u8(lo, m7f)));
+        vst1q_u8(e, vsriq_n_u8::<7>(vaddq_u8(hi, hi), lo));
+        vst1q_u8(s, vbslq_u8(m80, hi, lo));
     }
     n
 }
 
 #[attune(wrap, import_intrinsics)]
 pub(super) fn zjoin_bf16_neon(_t: NeonToken, exp: &[u8], sm: &[u8], dst: &mut [u8]) -> usize {
-    let m7f = vdupq_n_u8(0x7F);
-    let m80 = vdupq_n_u8(0x80);
     let n = exp.len() & !15;
     let (exp_c, _) = exp[..n].as_chunks::<16>();
     let (sm_c, _) = sm[..n].as_chunks::<16>();
@@ -287,8 +284,8 @@ pub(super) fn zjoin_bf16_neon(_t: NeonToken, exp: &[u8], sm: &[u8], dst: &mut [u
     for ((e, s), [da, db]) in exp_c.iter().zip(sm_c.iter()).zip(d_pairs.iter_mut()) {
         let ev = vld1q_u8(e);
         let sv = vld1q_u8(s);
-        let lo = vorrq_u8(vshlq_n_u8::<7>(ev), vandq_u8(sv, m7f));
-        let hi = vorrq_u8(vandq_u8(sv, m80), vshrq_n_u8::<1>(ev));
+        let lo = vsliq_n_u8::<7>(sv, ev);
+        let hi = vsriq_n_u8::<1>(sv, ev);
         vst1q_u8(da, vzip1q_u8(lo, hi));
         vst1q_u8(db, vzip2q_u8(lo, hi));
     }
@@ -304,7 +301,6 @@ pub(super) fn zsplit_f32_neon(
     m_mid: &mut [u8],
     m_lo: &mut [u8],
 ) -> usize {
-    let m7f = vdupq_n_u8(0x7F);
     let m80 = vdupq_n_u8(0x80);
     let n = exp.len() & !15;
     let (s_quads, _) = src[..n * 4].as_chunks::<16>().0.as_chunks::<4>();
@@ -333,8 +329,8 @@ pub(super) fn zsplit_f32_neon(
         let p1 = vuzp1q_u8(od01, od23); // m_mid
         let p3 = vuzp2q_u8(od01, od23); // [s:1 | e7..1:7]
 
-        vst1q_u8(de, vorrq_u8(vshlq_n_u8::<1>(p3), vshrq_n_u8::<7>(p2)));
-        vst1q_u8(ds, vorrq_u8(vandq_u8(p3, m80), vandq_u8(p2, m7f)));
+        vst1q_u8(de, vsriq_n_u8::<7>(vaddq_u8(p3, p3), p2));
+        vst1q_u8(ds, vbslq_u8(m80, p3, p2));
         vst1q_u8(dm, p1);
         vst1q_u8(dl, p0);
     }
@@ -350,8 +346,6 @@ pub(super) fn zjoin_f32_neon(
     m_lo: &[u8],
     dst: &mut [u8],
 ) -> usize {
-    let m7f = vdupq_n_u8(0x7F);
-    let m80 = vdupq_n_u8(0x80);
     let n = exp.len() & !15;
     let (c_exp, _) = exp[..n].as_chunks::<16>();
     let (c_sm, _) = sm_hi[..n].as_chunks::<16>();
@@ -370,8 +364,8 @@ pub(super) fn zjoin_f32_neon(
         let p1 = vld1q_u8(sm);
         let p0 = vld1q_u8(sl);
 
-        let p2 = vorrq_u8(vshlq_n_u8::<7>(ev), vandq_u8(sv, m7f));
-        let p3 = vorrq_u8(vandq_u8(sv, m80), vshrq_n_u8::<1>(ev));
+        let p2 = vsliq_n_u8::<7>(sv, ev);
+        let p3 = vsriq_n_u8::<1>(sv, ev);
 
         let u01_lo = vreinterpretq_u16_u8(vzip1q_u8(p0, p1));
         let u01_hi = vreinterpretq_u16_u8(vzip2q_u8(p0, p1));
@@ -416,24 +410,31 @@ pub(super) fn zigzag_decode_i8_neon(_t: NeonToken, src: &[u8], dst: &mut [u8]) -
 
 #[attune(wrap, import_intrinsics)]
 pub(super) fn delta_encode_u8_neon(_t: NeonToken, src: &[u8], dst: &mut [u8]) -> usize {
-    let n = src.len() & !15;
-    if n == 0 {
+    if src.len() < 17 {
         return 0;
     }
-    let mut last = vdupq_n_u8(0);
-    let (src_c, _) = src[..n].as_chunks::<16>();
-    let (dst_c, _) = dst[..n].as_chunks_mut::<16>();
-    for (s, d) in src_c.iter().zip(dst_c.iter_mut()) {
-        let cur = vld1q_u8(s);
-        let prev = vextq_u8::<15>(last, cur);
-        last = cur;
-        vst1q_u8(d, vsubq_u8(cur, prev));
+    dst[0] = src[0];
+    let end = 1 + ((src.len() - 1) & !15);
+    let (cur_c, _) = src[1..end].as_chunks::<16>();
+    let (prev_c, _) = src[..end - 1].as_chunks::<16>();
+    let (dst_c, _) = dst[1..end].as_chunks_mut::<16>();
+    for ((cur, prev), d) in cur_c.iter().zip(prev_c.iter()).zip(dst_c.iter_mut()) {
+        vst1q_u8(d, vsubq_u8(vld1q_u8(cur), vld1q_u8(prev)));
     }
-    n
+    end
+}
+
+#[attune(neon, import_intrinsics)]
+#[inline(always)]
+fn prefix_sum_u8x16(_t: NeonToken, mut v: uint8x16_t, zero: uint8x16_t) -> uint8x16_t {
+    v = vaddq_u8(v, vextq_u8::<15>(zero, v));
+    v = vaddq_u8(v, vextq_u8::<14>(zero, v));
+    v = vaddq_u8(v, vextq_u8::<12>(zero, v));
+    vaddq_u8(v, vextq_u8::<8>(zero, v))
 }
 
 #[attune(wrap, import_intrinsics)]
-pub(super) fn delta_decode_u8_neon(_t: NeonToken, src: &[u8], dst: &mut [u8]) -> usize {
+pub(super) fn delta_decode_u8_neon(t: NeonToken, src: &[u8], dst: &mut [u8]) -> usize {
     let n = src.len() & !15;
     if n == 0 {
         return 0;
@@ -442,13 +443,37 @@ pub(super) fn delta_decode_u8_neon(_t: NeonToken, src: &[u8], dst: &mut [u8]) ->
     let mut carry = zero;
     let (src_c, _) = src[..n].as_chunks::<16>();
     let (dst_c, _) = dst[..n].as_chunks_mut::<16>();
-    for (s, d) in src_c.iter().zip(dst_c.iter_mut()) {
-        let mut v = vld1q_u8(s);
-        v = vaddq_u8(v, vextq_u8::<15>(zero, v));
-        v = vaddq_u8(v, vextq_u8::<14>(zero, v));
-        v = vaddq_u8(v, vextq_u8::<12>(zero, v));
-        v = vaddq_u8(v, vextq_u8::<8>(zero, v));
-        v = vaddq_u8(v, carry);
+    let (src4, src_rem) = src_c.as_chunks::<4>();
+    let (dst4, dst_rem) = dst_c.as_chunks_mut::<4>();
+    // 4-way parallel prefix sum + carry tree: loop-carried dependency on `carry` is
+    // a single `vaddq_u8` per 64 bytes instead of a 16-byte serial chain.
+    for ([s0, s1, s2, s3], [d0, d1, d2, d3]) in src4.iter().zip(dst4.iter_mut()) {
+        let p0 = prefix_sum_u8x16(t, vld1q_u8(s0), zero);
+        let p1 = prefix_sum_u8x16(t, vld1q_u8(s1), zero);
+        let p2 = prefix_sum_u8x16(t, vld1q_u8(s2), zero);
+        let p3 = prefix_sum_u8x16(t, vld1q_u8(s3), zero);
+
+        let e0 = vdupq_laneq_u8::<15>(p0);
+        let e1 = vdupq_laneq_u8::<15>(p1);
+        let e2 = vdupq_laneq_u8::<15>(p2);
+        let e3 = vdupq_laneq_u8::<15>(p3);
+
+        let e01 = vaddq_u8(e0, e1);
+        let e23 = vaddq_u8(e2, e3);
+        let e03 = vaddq_u8(e01, e23);
+
+        let c1 = vaddq_u8(carry, e0);
+        let c2 = vaddq_u8(carry, e01);
+        let c3 = vaddq_u8(c2, e2);
+
+        vst1q_u8(d0, vaddq_u8(p0, carry));
+        vst1q_u8(d1, vaddq_u8(p1, c1));
+        vst1q_u8(d2, vaddq_u8(p2, c2));
+        vst1q_u8(d3, vaddq_u8(p3, c3));
+        carry = vaddq_u8(carry, e03);
+    }
+    for (s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        let v = vaddq_u8(prefix_sum_u8x16(t, vld1q_u8(s), zero), carry);
         carry = vdupq_laneq_u8::<15>(v);
         vst1q_u8(d, v);
     }
