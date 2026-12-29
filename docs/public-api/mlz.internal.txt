@@ -9,15 +9,16 @@
 
 ## summary
 #
-#   inherent methods                           10
-#   trait roster entries (type × trait)        13
+#   inherent methods                           12
+#   trait roster entries (type × trait)        16
 #
 # per-module pub lines:
 #   (root)                            2
 #   error                             5
+#   ext                               2
 #   stream                            3
 
-## items (10 lines)
+## items (12 lines)
 
 pub fn SimdOptions::assert_fields_are_eq(&self)
 pub fn StreamIndex::assert_fields_are_eq(&self)
@@ -26,11 +27,13 @@ pub fn error::DecodeOutcome::assert_fields_are_eq(&self)
 pub fn error::Error::assert_fields_are_eq(&self)
 pub fn error::Limits::assert_fields_are_eq(&self)
 pub fn error::ResourceEstimate::assert_fields_are_eq(&self)
+pub fn ext::rans::Config::assert_fields_are_eq(&self)
+pub fn ext::rans::Header::assert_fields_are_eq(&self)
 pub fn stream::OffsetPair::assert_fields_are_eq(&self)
 pub fn stream::StreamConfig::assert_fields_are_eq(&self)
 pub fn stream::StreamHeader::assert_fields_are_eq(&self)
 
-## trait impls (13 types)
+## trait impls (16 types)
 
 Level: TrivialClone
 SimdOptions: TrivialClone
@@ -41,6 +44,9 @@ error::DecodeOutcome: TrivialClone
 error::Error: TrivialClone
 error::Limits: TrivialClone
 error::ResourceEstimate: TrivialClone
+ext::rans::Config: TrivialClone
+ext::rans::Decoder: TrivialClone
+ext::rans::Header: TrivialClone
 ext::transforms::BytePlaneOrder: TrivialClone
 stream::OffsetPair: TrivialClone
 stream::StreamConfig: TrivialClone

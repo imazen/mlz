@@ -640,7 +640,11 @@ pub struct DecodeOutcome {
 }
 
 impl DecodeOutcome {
-    #[cfg(any(feature = "decode-classic", feature = "alloc"))]
+    #[cfg(any(
+        feature = "decode-classic",
+        feature = "ext-rans-decode",
+        feature = "alloc"
+    ))]
     #[inline]
     pub(crate) const fn new(input_consumed: usize, output_written: usize) -> Self {
         Self {

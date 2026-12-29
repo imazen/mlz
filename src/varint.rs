@@ -252,8 +252,40 @@ pub(crate) fn rvarint(b: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// Byte length of `x` encoded as an unsigned LEB128 varint (`1..=10`).
+#[cfg(any(feature = "ext-rans-decode", feature = "ext-rans-encode"))]
+#[inline]
+pub(crate) const fn uvarint_len(mut x: u64) -> usize {
+    let mut n = 1usize;
+    while x >= 0x80 {
+        x >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Encodes `x` as an unsigned LEB128 varint into `dst`, returning bytes written.
+#[cfg(feature = "ext-rans-encode")]
+#[inline]
+pub(crate) fn put_uvarint_slice(dst: &mut [u8], mut x: u64) -> Option<usize> {
+    let mut i = 0usize;
+    while x >= 0x80 {
+        if i >= dst.len() {
+            return None;
+        }
+        dst[i] = (x as u8) | 0x80;
+        x >>= 7;
+        i += 1;
+    }
+    if i >= dst.len() {
+        return None;
+    }
+    dst[i] = x as u8;
+    Some(i + 1)
+}
+
 /// Appends an unsigned 64-bit varint to `dst`.
-#[cfg(feature = "stream")]
+#[cfg(any(feature = "stream", feature = "ext-rans-encode"))]
 #[inline]
 pub(crate) fn put_uvarint_vec(dst: &mut alloc::vec::Vec<u8>, mut x: u64) {
     while x >= 0x80 {

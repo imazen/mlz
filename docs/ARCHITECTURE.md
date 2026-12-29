@@ -10,8 +10,8 @@
 
 1. **Pure safe-Rust:** `#![forbid(unsafe_code)]` across the entire crate. SIMD kernels use `archmage` (`#[attune]`/`attuned!`) without ever exposing `archmage` types or tokens in the public API. Zero `magetypes` dependency in core MinLZ/PivCo.
 2. **Both `core`-only (`no_alloc`) AND full `alloc` (`whereat` + `how-far`) APIs — 100% additive:**
-   - **Zero-`alloc` `core`-only layer** (works with `--no-default-features --features decode-classic` or `--features ext-transforms`, even on bare-metal `thumbv7em-none-eabihf` with no global allocator): `parse_block_header`, `decoded_block_len`, `ClassicDecoder`, and `ext::transforms::*` return `core::result::Result<T, Error>` and accept `Option<&dyn enough::Stop>`.
-   - **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`, `stream`, `std`, `default`): `BlockDecoder`, `SimdBlockDecoder`, `pivco::*`, `BlockEncoder`, `StreamDecoder`, and `StreamEncoder` return `core::result::Result<T, whereat::At<Error>>` (with `whereat::define_at_crate_info!()`) and accept `Option<&dyn how_far::Pulse>` (wrapping `enough::Stop` via `how_far::StopOnly`).
+   - **Zero-`alloc` `core`-only layer** (works with `--no-default-features --features decode-classic`, `--features ext-transforms`, or `--features ext-rans-decode`, even on bare-metal `thumbv7em-none-eabihf` with no global allocator): `parse_block_header`, `decoded_block_len`, `ClassicDecoder`, `ext::transforms::*`, and `ext::rans::{parse_header, decode_chunk_into, Decoder}` return `core::result::Result<T, Error>` and accept `Option<&dyn enough::Stop>`.
+   - **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`, `ext-rans-encode`, `stream`, `std`, `default`): `BlockDecoder`, `SimdBlockDecoder`, `pivco::*`, `BlockEncoder`, `StreamDecoder`, `StreamEncoder`, and `ext::rans::{Encoder, compress, decompress, Decoder::decode_to_vec}` return `core::result::Result<T, whereat::At<Error>>` (with `whereat::define_at_crate_info!()`) and accept `Option<&dyn how_far::Pulse>` (wrapping `enough::Stop` via `how_far::StopOnly`).
    - No Cargo feature ever changes an existing function's signature.
 3. **Compression-bomb & DoS hardening:**
    - Mandatory/configurable `max_output_size` and optional `max_expansion_ratio` checked *before* allocating output or scratch.
@@ -26,7 +26,7 @@
 5. **Strict wire separation:**
    - Standard MinLZ blocks start with `0x00`; MinLZ `.mz` streams start with `0xff 0x06 0x00 0x00 b"MinLz"`.
    - All `SimdOptions` tuning knobs (`shape_tables`, `small_chunks`, `literals_only`, `op_cost`, `tight_chunk_limit`, `no_overlap`, `split_cost`, `long_runs`) emit 100% standard MinLZ v1.1 wire blocks.
-   - Imazen extensions live strictly under `mlz::ext::*` + `ext-*` features, exposing pure stateless transforms with zero custom wire formats so callers keep full control over container framing.
+   - Imazen extensions live strictly under `mlz::ext::*` + default-OFF `ext-*` features (`ext-transforms` stateless 1D transforms, and `ext-rans-*` standalone 4-way 12-bit order-0 byte rANS entropy codec with its own versioned `[b'R', 0x01]` framing and raw chunk API).
 
 ---
 
@@ -51,6 +51,9 @@ Default features: `default = ["std", "decode", "encode", "stream", "simd"]`.
 | `simd` | `archmage` | Safe SIMD kernels (AVX2 V3, NEON, WASM128); disable for scalar + zero proc-macros |
 | `avx512` | `simd`, `archmage/avx512` | Opt-in AVX-512 V4x (`F/BW/VL/VBMI/VBMI2/VPOPCNTDQ`) + AVX-512 histogram |
 | `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`bss2/4/8`, `zsplit_f32/bf16/f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen` `u8`/`u16`/`u32`/`u64`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`) |
+| `ext-rans-decode` | *(none — `core`-only!)* | 4-way 12-bit order-0 byte rANS decoder (`decode_chunk_into`, `parse_header`, `Decoder`, `0 B` heap alloc; additive `decode_to_vec` / `decompress` when `alloc` is enabled) |
+| `ext-rans-encode` | `alloc` | Reusable 4-way 12-bit order-0 byte rANS encoder (`Config`, `Encoder`, `compress`, deterministic pure-integer normalization) |
+| `ext-rans` | `ext-rans-decode`, `ext-rans-encode` | Convenience umbrella for both `mlz::ext::rans` decode and encode |
 
 ---
 
@@ -68,8 +71,10 @@ flowchart TB
 
     subgraph Ext["Imazen Extensions (default-OFF ext-* features)"]
         Xform["mlz::ext::transforms\nzsplit_f32/bf16/f16, bss2/4/8, zigzag, delta, total_order, narrow/widen"]
+        Rans["mlz::ext::rans\n4-way 12-bit order-0 byte rANS (raw chunks & 'R'+0x01 framing)"]
         Xform -.-> Block
         Xform -.-> Pivco
+        Xform -.-> Rans
     end
 ```
 
@@ -94,27 +99,36 @@ src/
 │   └── mod.rs, crc32c.rs, index.rs, io.rs, concurrent.rs
 └── ext/                        # [ext-*]
     ├── mod.rs
+    ├── rans/{mod.rs, decode.rs, encode.rs}
     └── transforms/{mod.rs, simd.rs, simd_x86.rs, simd_neon.rs, simd_wasm.rs}
 ```
 
 ---
 
-## 5. Measured WASM32 Codegen Sizes
+## 5. Measured WASM32 & x86-64 Linked Codegen Sizes
 
-Measured on `wasm32-unknown-unknown` `cdylib` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`), post-processed with `wasm-opt -Oz`:
+Measured as linked consumer binary delta above an empty harness (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, custom WASM sections stripped, `brotli -q 11`, no `wasm-opt`; `x86_64` measured with `opt-level = 3`, `lto = "fat"`). Every profile includes `zjoin_f32` alongside the listed decoder:
 
-| Profile | `wasm-opt -Oz` | `brotli -q 11` |
-| --- | ---: | ---: |
-| `ext-transforms` (`core`-only) | 366 B | 241 B |
-| `decode-classic` (`core`-only) | 4,055 B | 1,706 B |
-| `--all-features` calling `ClassicDecoder` only | 4,138 B | 1,726 B |
-| `decode-pivco` (scalar) | 12,866 B | 5,501 B |
-| `decode-pivco,simd` (`+simd128`) | 32,697 B | 9,149 B |
-| `decode-simd` (scalar) | 29,624 B | 12,011 B |
-| `decode-simd,simd` (`+simd128`) | 62,936 B | 18,973 B |
-| `--all-features` calling `SimdBlockDecoder` only | 63,123 B | 19,012 B |
-| `decode,simd` (`BlockDecoder`, `+simd128`) | 67,098 B | 20,402 B |
-| `decode,stream,simd` (`StreamDecoder`, `+simd128`) | 93,167 B | 33,729 B |
+| Profile (paired with `zjoin_f32`) | WASM32 Raw Delta | WASM32 `br -q 11` Delta | x86-64 `.text` Delta | x86-64 `.rodata` Delta |
+| --- | ---: | ---: | ---: | ---: |
+| `ext::rans::decode_chunk_into` (scalar) | +5,167 B | +1,650 B | — | — |
+| `ext::rans::decode_chunk_into` (`+simd128` / AVX2) | +5,840 B | +2,103 B | +3,840 B | +216 B |
+| `ext::rans::Decoder` framed (scalar) | +7,080 B | +2,466 B | — | — |
+| `ext::rans::Decoder` framed (`+simd128` / AVX2) | +7,681 B | +2,802 B | +5,584 B | +312 B |
+| `ClassicDecoder` (`decode-classic`, scalar) | +13,608 B | +4,189 B | +5,952 B | +368 B |
+| `ClassicDecoder` (`+simd128`) | +13,541 B | +4,184 B | — | — |
+| `pivco::Decoder` (scalar) | +20,931 B | +7,683 B | +17,376 B | +688 B |
+| `pivco::Decoder` (`simd`: `+simd128` / AVX2) | +38,156 B | +12,574 B | +39,136 B | +2,672 B |
+| `SimdBlockDecoder` (scalar) | +46,453 B | +15,585 B | +40,976 B | +5,528 B |
+| `SimdBlockDecoder` (`simd`: `+simd128` / AVX2) | +89,973 B | +25,247 B | +114,384 B | +11,928 B |
+| `SimdBlockDecoder` (`avx512`) | — | — | +160,256 B | +18,264 B |
+| `StreamDecoder` (`decode,stream,simd`) | +147,034 B | +44,575 B | +157,841 B | +27,040 B |
+
+Key design choices keeping linked footprints compact without hurting native server decode speed:
+- `DELTA = true` (`delta_literals`) routes to a single compact executor rather than doubling SIMD window monomorphizations across ISAs.
+- `FLAT` (`no_overlap`) is handled only inside cold short-offset / clamp branches (mathematically identical on the hot path when `last <= dr && last >= ml`).
+- `pivco::Decoder` lazily initializes its 8 KiB SIMD merge shuffle tables (`AVX2`/`NEON`/`WASM128`) on first decode so zero static 8 KiB tables are embedded in `.rodata` or WASM `Data`.
+- On `wasm32 +simd128`, `SimdDecoder` and `pivco::Decoder` dispatch directly via `Wasm128Token::summon()` so LLVM dead-code-eliminates scalar fallbacks in production builds.
 
 ---
 

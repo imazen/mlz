@@ -26,6 +26,9 @@ mod dos;
 #[cfg(feature = "ext-transforms")]
 #[path = "suite/ext.rs"]
 mod ext;
+#[cfg(all(feature = "ext-rans-decode", feature = "ext-rans-encode"))]
+#[path = "suite/rans.rs"]
+mod rans;
 #[cfg(all(
     feature = "std",
     feature = "simd",
@@ -92,6 +95,44 @@ fn core_only_transforms_smoke() {
     )
     .unwrap();
     assert_eq!(back, src);
+}
+
+#[cfg(feature = "ext-rans-decode")]
+#[test]
+fn core_only_rans_decode_smoke() {
+    // 1. Empty framed stream: [b'R', 0x01, 0x00].
+    let empty = [b'R', 0x01, 0x00];
+    let h0 = mlz::ext::rans::parse_header(&empty).unwrap();
+    assert_eq!(h0.decoded_len(), 0);
+    assert_eq!(h0.chunk_count(), 0);
+    let mut dst0 = [];
+    let o0 = mlz::ext::rans::Decoder::new()
+        .decode_into(&empty, &mut dst0, None)
+        .unwrap();
+    assert_eq!(o0.output_written(), 0);
+
+    // 2. Single-chunk RLE [0x02, b'Z'] + Raw [0x00, b'a', b'b', b'c'].
+    let mut rle_out = [0u8; 32];
+    mlz::ext::rans::decode_chunk_into(&[0x02, b'Z'], &mut rle_out).unwrap();
+    assert_eq!(rle_out, [b'Z'; 32]);
+
+    let mut raw_out = [0u8; 3];
+    mlz::ext::rans::decode_chunk_into(&[0x00, b'a', b'b', b'c'], &mut raw_out).unwrap();
+    assert_eq!(&raw_out, b"abc");
+
+    // 3. Framed RLE stream: [b'R', 0x01, len=16, chunk=16, wire_len=2, 0x02, b'Q'].
+    let framed = [b'R', 0x01, 16, 16, 2, 0x02, b'Q'];
+    let h1 = mlz::ext::rans::parse_header(&framed).unwrap();
+    assert_eq!(h1.decoded_len(), 16);
+    assert_eq!(h1.chunk_size(), 16);
+    assert_eq!(h1.chunk_count(), 1);
+    let mut dst1 = [0u8; 16];
+    let o1 = mlz::ext::rans::Decoder::new()
+        .decode_into(&framed, &mut dst1, None)
+        .unwrap();
+    assert_eq!(o1.input_consumed(), framed.len());
+    assert_eq!(o1.output_written(), 16);
+    assert_eq!(dst1, [b'Q'; 16]);
 }
 
 /// Deterministic PRNG for reproducible test corpora.

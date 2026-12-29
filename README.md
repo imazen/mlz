@@ -10,7 +10,7 @@
 - **Compression-bomb & DoS hardened:** mandatory output caps, optional expansion-ratio limits, zero-allocation structural pre-validation before allocating output or scratch, fallible allocations everywhere, and bounded skippable/empty-stream budgets.
 - **Granular Cargo features & tiny WASM footprint:** `core`-only zero-`alloc` `ClassicDecoder` compiles to ~4.1 KiB (`wasm-opt -Oz`, ~1.7 KiB Brotli); separate concrete decoders (`ClassicDecoder`, `SimdBlockDecoder`, `pivco::Decoder`) let LTO tree-shake unused paths even under workspace feature unification.
 - **Cooperative cancellation:** `enough::Stop` on the `core`-only layer and `how_far::Pulse` on the `alloc` layer.
-- **Strictly separated extensions (off by default):** 4-ISA SIMD reversible 1D byte/numeric transforms (`ext-transforms`, `core`-only, zero custom wire formats).
+- **Strictly separated extensions (off by default):** 4-ISA SIMD reversible 1D byte/numeric transforms (`ext-transforms`, `core`-only) and compact 4-way 12-bit order-0 byte rANS (`ext-rans-decode` `core`-only, `ext-rans-encode`, `ext-rans` umbrella — ~5.8 KiB raw / ~2.1 KiB Brotli WASM paired with `zjoin_f32`).
 
 See [docs/ARCHITECTURE.md](https://github.com/imazen/mlz/blob/main/docs/ARCHITECTURE.md) for the full Cargo feature matrix, wire layout, and measured WASM32 codegen sizes.
 
@@ -110,7 +110,7 @@ Default features: `std`, `decode`, `encode`, `stream`, `simd`.
 - **Minimal decoders:** `decode-classic` (`core`-only), `decode-pivco`, `decode-simd`, `decode`
 - **Minimal encoders:** `encode-pivco`, `encode-classic`, `encode-simd`, `encode-ultra`, `encode`
 - **Framing & SIMD:** `stream`, `simd` (AVX2/NEON/WASM128), `avx512` *(opt-in)*
-- **Extensions *(opt-in, default off)*:** `ext-transforms` (`core`-only, stateless byte/numeric pre-transforms)
+- **Extensions *(opt-in, default off)*:** `ext-transforms` (`core`-only, stateless byte/numeric pre-transforms), `ext-rans-decode` (`core`-only, 4-way 12-bit order-0 byte rANS decoder), `ext-rans-encode`, `ext-rans`
 
 ## Production supply chain
 

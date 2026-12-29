@@ -96,6 +96,17 @@ avx512 = ["simd", "archmage/avx512", "zenhash?/avx512"]
 ## Works with zero heap allocation even without `alloc` (`core`-only `no_std`).
 ext-transforms = []
 
+## Imazen extension: compact 4-way 12-bit order-0 byte rANS decoder (`mlz::ext::rans`).
+## Works with zero heap allocation even without `alloc` (`core`-only `no_std`).
+ext-rans-decode = []
+
+## Imazen extension: compact 4-way 12-bit order-0 byte rANS encoder (`mlz::ext::rans`).
+## Implies `alloc`.
+ext-rans-encode = ["alloc"]
+
+## Convenience umbrella: both `ext-rans-decode` and `ext-rans-encode`.
+ext-rans = ["ext-rans-decode", "ext-rans-encode"]
+
 [dependencies]
 enough = { version = "0.4.5", default-features = false }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc", "min_const_generics"], optional = true }

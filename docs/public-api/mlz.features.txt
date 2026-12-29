@@ -1,5 +1,5 @@
 # mlz public API — additions from non-default features
-# features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-transforms,simd,std,stream
+# features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-rans,ext-rans-decode,ext-rans-encode,ext-transforms,simd,std,stream
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,20 +9,63 @@
 
 ## summary
 #
-#   pub modules                                 2
-#   pub types (struct/enum/trait/alias)         1
-#   free functions                             52
+#   pub modules                                 3
+#   pub types (struct/enum/trait/alias)         5
+#   pub consts/statics                         22
+#   free functions                             56
+#   inherent methods                            9
 #   enum variants                               2
-#   trait roster entries (type × trait)         8
-#   auto-trait-complete types                   1
+#   trait roster entries (type × trait)        34
+#   auto-trait-complete types                   4
+#   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                            1
-#   ext                              56
+#   (root)                           18
+#   ext                              79
 
-## items (57 lines)
+## items (97 lines)
 
 pub mod ext
+pub mod ext::rans
+#[non_exhaustive] pub struct ext::rans::Config
+pub const fn ext::rans::Config::chunk_size(&self) -> usize
+pub const fn ext::rans::Config::new() -> Self
+pub const fn ext::rans::Config::with_chunk_size(self, usize) -> Self
+pub struct ext::rans::Decoder
+pub fn ext::rans::Decoder::decode_into(&self, &[u8], &mut [u8], core::option::Option<&dyn enough::Stop>) -> error::CoreResult<error::DecodeOutcome>
+pub fn ext::rans::Decoder::decode_to_vec(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn ext::rans::Decoder::estimate_resources(&ext::rans::Header) -> error::ResourceEstimate
+pub const fn ext::rans::Decoder::limits(&self) -> error::Limits
+pub const fn ext::rans::Decoder::new() -> Self
+pub fn ext::rans::Decoder::set_limits(&mut self, error::Limits)
+pub const fn ext::rans::Decoder::with_limits(self, error::Limits) -> Self
+pub const fn ext::rans::Decoder::with_max_output_size(self, core::option::Option<u64>) -> Self
+pub struct ext::rans::Encoder
+pub const fn ext::rans::Encoder::config(&self) -> ext::rans::Config
+pub fn ext::rans::Encoder::encode_chunk_into(&mut self, &[u8], &mut [u8]) -> error::Result<usize>
+pub fn ext::rans::Encoder::encode_chunk_to_vec(&mut self, &[u8]) -> error::Result<alloc::vec::Vec<u8>>
+pub fn ext::rans::Encoder::encode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn ext::rans::Encoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn ext::rans::Encoder::new() -> Self
+pub fn ext::rans::Encoder::retained_bytes(&self) -> usize
+pub fn ext::rans::Encoder::set_config(&mut self, ext::rans::Config)
+pub const fn ext::rans::Encoder::with_config(ext::rans::Config) -> Self
+#[non_exhaustive] pub struct ext::rans::Header
+pub const fn ext::rans::Header::chunk_count(&self) -> u64
+pub const fn ext::rans::Header::chunk_size(&self) -> usize
+pub const fn ext::rans::Header::decoded_len(&self) -> u64
+pub const fn ext::rans::Header::estimate_decode_memory(&self) -> error::ResourceEstimate
+pub const ext::rans::DEFAULT_CHUNK_SIZE: usize
+pub const ext::rans::MAX_CHUNK_SIZE: usize
+pub const ext::rans::PROB_BITS: u32
+pub const ext::rans::PROB_SCALE: u32
+pub const ext::rans::RANS_L: u32
+pub fn ext::rans::compress(&[u8]) -> error::Result<alloc::vec::Vec<u8>>
+pub fn ext::rans::decode_chunk_into(&[u8], &mut [u8]) -> error::CoreResult<()>
+pub fn ext::rans::decompress(&[u8], usize) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn ext::rans::max_encoded_chunk_len(usize) -> core::option::Option<usize>
+pub const fn ext::rans::max_encoded_len(usize, usize) -> core::option::Option<usize>
+pub fn ext::rans::parse_header(&[u8]) -> error::CoreResult<ext::rans::Header>
 pub mod ext::transforms
 #[non_exhaustive] pub enum ext::transforms::BytePlaneOrder
 pub ext::transforms::BytePlaneOrder::LsbFirst
@@ -80,10 +123,15 @@ pub fn ext::transforms::zsplit_f16(&[u8], &mut [u8], &mut [u8], &mut [u8], &mut 
 pub fn ext::transforms::zsplit_f32(&[u8], &mut [u8], &mut [u8], &mut [u8], &mut [u8]) -> error::CoreResult<()>
 pub fn ext::transforms::zsplit_f32_contiguous(&[u8], &mut [u8]) -> error::CoreResult<()>
 
-## trait impls (1 types)
+## trait impls (5 types)
 
+ext::rans::Config: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+ext::rans::Decoder: Clone, Copy, Debug, Default, Forget, Move
+ext::rans::Encoder: Debug, Default, Forget, Move
+ext::rans::Header: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
 ext::transforms::BytePlaneOrder: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 
 ## auto traits
 
-1 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+4 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+ext::rans::Encoder: !Freeze !Send !Sync !Unpin !UnwindSafe

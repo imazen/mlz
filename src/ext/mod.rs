@@ -14,11 +14,15 @@
 
 //! Strictly separated opt-in Imazen extensions (all default-OFF).
 //!
-//! Nothing in this module alters MinLZ v1.1 wire compatibility or introduces custom container
-//! wire formats:
-//! - [`transforms`] (`ext-transforms`, `core`-only `no_alloc`): pure stateless reversible 1D
+//! Nothing in this module alters MinLZ v1.1 wire compatibility:
+//! - `transforms` (`ext-transforms`, `core`-only `no_alloc`): pure stateless reversible 1D
 //!   byte-plane & numeric transforms (`bss2`/`bss4`/`bss8`, `zsplit_f32`, `zsplit_bf16`,
 //!   `zsplit_f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`, `block_transpose`).
+//! - `rans` (`ext-rans-decode` `core`-only `no_alloc`, `ext-rans-encode` `alloc`, `ext-rans`):
+//!   compact 4-way 12-bit order-0 byte rANS entropy codec supporting fractional `< 1 bit/symbol`
+//!   coding with a tiny linked WASM/native footprint.
 
+#[cfg(any(feature = "ext-rans-decode", feature = "ext-rans-encode"))]
+pub mod rans;
 #[cfg(feature = "ext-transforms")]
 pub mod transforms;

@@ -26,10 +26,12 @@
 //!
 //! # Two additive API layers
 //!
-//! 1. **Zero-`alloc` `core`-only layer** (works with `--no-default-features --features decode-classic`
-//!    or `--features ext-transforms`, even on bare-metal targets with no global allocator):
-//!    [`parse_block_header`], [`decoded_block_len`], `ClassicDecoder`, and `ext::transforms::*`
-//!    return [`CoreResult<T>`] (`Result<T, Error>`) and accept `Option<&dyn enough::Stop>`.
+//! 1. **Zero-`alloc` `core`-only layer** (works with `--no-default-features --features decode-classic`,
+//!    `--features ext-transforms`, or `--features ext-rans-decode`, even on bare-metal targets
+//!    with no global allocator):
+//!    [`parse_block_header`], [`decoded_block_len`], `ClassicDecoder`, `ext::transforms::*`, and
+//!    `ext::rans::Decoder` return [`CoreResult<T>`] (`Result<T, Error>`) and accept
+//!    `Option<&dyn enough::Stop>`.
 //! 2. **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`,
 //!    `stream`, `std`, and `default`):
 //!    `BlockDecoder`, `SimdBlockDecoder`, `pivco`, `BlockEncoder`, and `stream::*` return
@@ -62,7 +64,11 @@ whereat::define_at_crate_info!();
 
 pub mod block;
 pub mod error;
-#[cfg(feature = "ext-transforms")]
+#[cfg(any(
+    feature = "ext-transforms",
+    feature = "ext-rans-decode",
+    feature = "ext-rans-encode"
+))]
 pub mod ext;
 #[cfg(any(feature = "decode-pivco", feature = "encode-pivco"))]
 pub mod pivco;
