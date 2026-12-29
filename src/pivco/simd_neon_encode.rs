@@ -200,9 +200,44 @@ fn gather_neon_impl<const EXACT_LEN: usize>(
     );
     let c64 = vdupq_n_u8(64);
     let mut mx = vdupq_n_u8(0);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let mut v = ld16(t, src, i);
+    let (src64, src_rem) = src.as_chunks::<64>();
+    let (dst64, dst_rem) = ranks.as_chunks_mut::<64>();
+    for (s, d) in src64.iter().zip(dst64.iter_mut()) {
+        let vs = vld1q_u8_x4(s.as_chunks::<16>().0.try_into().unwrap());
+        let mut r0 = vqtbl4q_u8(t0, vs.0);
+        let mut r1 = vqtbl4q_u8(t0, vs.1);
+        let mut r2 = vqtbl4q_u8(t0, vs.2);
+        let mut r3 = vqtbl4q_u8(t0, vs.3);
+        let v0 = vsubq_u8(vs.0, c64);
+        let v1 = vsubq_u8(vs.1, c64);
+        let v2 = vsubq_u8(vs.2, c64);
+        let v3 = vsubq_u8(vs.3, c64);
+        r0 = vqtbx4q_u8(r0, t1, v0);
+        r1 = vqtbx4q_u8(r1, t1, v1);
+        r2 = vqtbx4q_u8(r2, t1, v2);
+        r3 = vqtbx4q_u8(r3, t1, v3);
+        let v0 = vsubq_u8(v0, c64);
+        let v1 = vsubq_u8(v1, c64);
+        let v2 = vsubq_u8(v2, c64);
+        let v3 = vsubq_u8(v3, c64);
+        r0 = vqtbx4q_u8(r0, t2, v0);
+        r1 = vqtbx4q_u8(r1, t2, v1);
+        r2 = vqtbx4q_u8(r2, t2, v2);
+        r3 = vqtbx4q_u8(r3, t2, v3);
+        r0 = vqtbx4q_u8(r0, t3, vsubq_u8(v0, c64));
+        r1 = vqtbx4q_u8(r1, t3, vsubq_u8(v1, c64));
+        r2 = vqtbx4q_u8(r2, t3, vsubq_u8(v2, c64));
+        r3 = vqtbx4q_u8(r3, t3, vsubq_u8(v3, c64));
+        mx = vmaxq_u8(vmaxq_u8(vmaxq_u8(r0, r1), vmaxq_u8(r2, r3)), mx);
+        vst1q_u8_x4(
+            d.as_chunks_mut::<16>().0.try_into().unwrap(),
+            uint8x16x4_t(r0, r1, r2, r3),
+        );
+    }
+    let (src16, src_tail) = src_rem.as_chunks::<16>();
+    let (dst16, dst_tail) = dst_rem.as_chunks_mut::<16>();
+    for (s, d) in src16.iter().zip(dst16.iter_mut()) {
+        let mut v = vld1q_u8(s);
         let mut r = vqtbl4q_u8(t0, v);
         v = vsubq_u8(v, c64);
         r = vqtbx4q_u8(r, t1, v);
@@ -211,15 +246,13 @@ fn gather_neon_impl<const EXACT_LEN: usize>(
         v = vsubq_u8(v, c64);
         r = vqtbx4q_u8(r, t3, v);
         mx = vmaxq_u8(r, mx);
-        st16(t, ranks, i, r);
-        i += 16;
+        vst1q_u8(d, r);
     }
     let mut m = vmaxvq_u8(mx);
-    while i < n {
-        let r = s2r[usize::from(src[i])];
-        ranks[i] = r;
-        m = m.max(r);
-        i += 1;
+    for (r, &b) in dst_tail.iter_mut().zip(src_tail.iter()) {
+        let v = s2r[usize::from(b)];
+        *r = v;
+        m = m.max(v);
     }
     m
 }
@@ -248,6 +281,7 @@ fn mask8(_t: NeonToken, v: uint8x16_t, thr: uint8x16_t, w: uint8x16_t) -> u8 {
 /// vector at both destinations. Junk after either side is overwritten by the
 /// next group or lies in caller-provided slack.
 #[attune(neon, import_intrinsics)]
+#[allow(clippy::too_many_arguments)]
 fn p16(
     t: NeonToken,
     v: uint8x16_t,

@@ -50,6 +50,7 @@ const SCRATCH_ALIGN: usize = 64;
 #[derive(Default)]
 pub struct Encoder {
     slab: Vec<u8>,
+    tier: Option<EncTier>,
     #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
     hscratch: Vec<u8>,
 }
@@ -95,9 +96,15 @@ impl Encoder {
     pub const fn new() -> Self {
         Self {
             slab: Vec::new(),
+            tier: None,
             #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             hscratch: Vec::new(),
         }
+    }
+
+    #[inline(always)]
+    fn tier(&mut self) -> EncTier {
+        *self.tier.get_or_insert_with(select_enc_tier)
     }
 
     /// Approximate heap bytes currently retained by internal encoder scratch buffers.
@@ -157,7 +164,7 @@ impl Encoder {
             return;
         }
         #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
-        if let EncTier::Avx512(tok) = select_enc_tier() {
+        if let EncTier::Avx512(tok) = self.tier() {
             if self.hscratch.is_empty() {
                 let _ = self.setup();
             }
@@ -223,12 +230,39 @@ impl Encoder {
         if let Some(p) = pulse {
             p.check().map_err(|r| at!(Error::Stopped(r)))?;
         }
+        let n = src.len();
+        if n == 0 || n > MAX_BLOCK_SIZE {
+            return Err(at!(Error::InvalidConfig(
+                "pivco block size must be 1..=65535"
+            )));
+        }
+        if !table.valid() {
+            return Err(at!(Error::InvalidConfig("pivco table is not initialized")));
+        }
+        let max_bound = table.max_encoded_len(n);
+        let start = dst.len();
+        if dst.try_reserve(max_bound).is_ok() {
+            dst.resize(start + max_bound, 0);
+            match self.encode_raw_impl::<true>(&mut dst[start..], src, table) {
+                Ok(Some(written)) => {
+                    dst.truncate(start + written);
+                    return Ok(written);
+                }
+                Ok(None) => {
+                    // Unreachable under mathematical upper bound, fall back to exact sizing.
+                    dst.truncate(start);
+                }
+                Err(e) => {
+                    dst.truncate(start);
+                    return Err(at!(e));
+                }
+            }
+        }
         let mut hist = [0u64; 256];
         self.histogram(&mut hist, src);
         let size = table
             .block_size(&hist)
             .ok_or_else(|| at!(Error::InvalidConfig("pivco: symbol missing from table")))?;
-        let start = dst.len();
         dst.try_reserve(size)
             .map_err(|_| at!(Error::AllocationFailed))?;
         dst.resize(start + size, 0);
@@ -266,24 +300,38 @@ impl Encoder {
         if let Some(p) = pulse {
             p.check().map_err(|r| at!(Error::Stopped(r)))?;
         }
-        let mut hist = [0u64; 256];
-        self.histogram(&mut hist, src);
-        let needed = table
-            .block_size(&hist)
-            .ok_or_else(|| at!(Error::InvalidConfig("pivco: symbol missing from table")))?;
-        if dst.len() < needed {
-            return Err(at!(Error::InsufficientSpace {
-                needed,
-                available: dst.len(),
-            }));
+        match self
+            .encode_raw_impl::<true>(dst, src, table)
+            .map_err(|e| at!(e))?
+        {
+            Some(written) => Ok(written),
+            None => {
+                // Cold path: `dst` was smaller than the encoded block; compute exact needed size.
+                let mut hist = [0u64; 256];
+                self.histogram(&mut hist, src);
+                let needed = table
+                    .block_size(&hist)
+                    .ok_or_else(|| at!(Error::InvalidConfig("pivco: symbol missing from table")))?;
+                Err(at!(Error::InsufficientSpace {
+                    needed,
+                    available: dst.len(),
+                }))
+            }
         }
-        self.encode_raw(&mut dst[..needed], src, table)
-            .map_err(|e| at!(e))?;
-        Ok(needed)
     }
 
     /// Fast crate-internal encode path used by MinLZ v1.1 SIMD block encoding.
     pub(crate) fn encode_raw(&mut self, dst: &mut [u8], src: &[u8], t: &Table) -> CoreResult<()> {
+        let _ = self.encode_raw_impl::<false>(dst, src, t)?;
+        Ok(())
+    }
+
+    fn encode_raw_impl<const CHECKED: bool>(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        t: &Table,
+    ) -> CoreResult<Option<usize>> {
         let n = src.len();
         if n == 0 || n > MAX_BLOCK_SIZE {
             return Err(Error::InvalidConfig("pivco block size must be 1..=65535"));
@@ -292,7 +340,7 @@ impl Encoder {
             return Err(Error::InvalidConfig("pivco table is not initialized"));
         }
         self.setup()?;
-        let enc_tier = select_enc_tier();
+        let enc_tier = self.tier();
         let (ranks, tmp, stage) = self.scratch();
         let mx = match enc_tier {
             #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
@@ -322,10 +370,16 @@ impl Encoder {
             stage,
             out: dst,
             pos: 0,
+            overflow: false,
         };
-        w.node(0, n, ranks, tmp, 0);
-        debug_assert_eq!(w.pos, w.out.len(), "pivco: dst is not exact block size");
-        Ok(())
+        w.node::<CHECKED>(0, n, ranks, tmp, 0);
+        if CHECKED && w.overflow {
+            return Ok(None);
+        }
+        if !CHECKED {
+            debug_assert_eq!(w.pos, w.out.len(), "pivco: dst is not exact block size");
+        }
+        Ok(Some(w.pos))
     }
 }
 
@@ -335,11 +389,19 @@ struct EncWalk<'a> {
     stage: &'a mut [u8],
     out: &'a mut [u8],
     pos: usize,
+    overflow: bool,
 }
 
 impl EncWalk<'_> {
-    fn node(&mut self, rec: usize, n: usize, ranks: &mut [u8], tmp: &mut [u8], depth: usize) {
-        if n == 0 {
+    fn node<const CHECKED: bool>(
+        &mut self,
+        rec: usize,
+        n: usize,
+        ranks: &mut [u8],
+        tmp: &mut [u8],
+        depth: usize,
+    ) {
+        if n == 0 || (CHECKED && self.overflow) {
             return;
         }
         let r = self.t.sched[rec];
@@ -347,6 +409,10 @@ impl EncWalk<'_> {
         if kind == KIND_FLAT {
             let d = r.flat_depth();
             let tb = (n * usize::from(d)).div_ceil(8);
+            if CHECKED && tb > self.out.len() - self.pos {
+                self.overflow = true;
+                return;
+            }
             let dst = &mut self.out[self.pos..self.pos + tb];
             match self.tier {
                 #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
@@ -367,6 +433,10 @@ impl EncWalk<'_> {
             return;
         }
         let nb = n.div_ceil(8);
+        if CHECKED && (usize::from(kind != KIND_BOTH) * 2 + nb) > self.out.len() - self.pos {
+            self.overflow = true;
+            return;
+        }
         let bm = &mut self.stage[depth * BS..];
         let nr = match (kind, self.tier) {
             #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
@@ -416,14 +486,21 @@ impl EncWalk<'_> {
             let (rr, sub) = tmp.split_at_mut(nr + RANK_SLACK);
             let right = rec + usize::from(r.right);
             if kind == KIND_LEAF_LEFT {
-                self.node(rec + 1, nr, rr, sub, depth + 1);
+                self.node::<CHECKED>(rec + 1, nr, rr, sub, depth + 1);
             } else if nr > nl {
-                self.node(right, nr, rr, sub, depth + 1);
-                self.node(rec + 1, nl, &mut *ranks, sub, depth + 1);
+                self.node::<CHECKED>(right, nr, rr, sub, depth + 1);
+                self.node::<CHECKED>(rec + 1, nl, &mut *ranks, sub, depth + 1);
             } else {
-                self.node(rec + 1, nl, &mut *ranks, sub, depth + 1);
-                self.node(right, nr, rr, sub, depth + 1);
+                self.node::<CHECKED>(rec + 1, nl, &mut *ranks, sub, depth + 1);
+                self.node::<CHECKED>(right, nr, rr, sub, depth + 1);
             }
+            if CHECKED && self.overflow {
+                return;
+            }
+        }
+        if CHECKED && nb > self.out.len() - self.pos {
+            self.overflow = true;
+            return;
         }
         self.out[self.pos..self.pos + nb].copy_from_slice(&self.stage[depth * BS..depth * BS + nb]);
         self.pos += nb;

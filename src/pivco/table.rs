@@ -37,6 +37,8 @@ pub struct Table {
     pub(crate) sched: [Rec; 255],
     pub(crate) nsched: u16,
     pub(crate) nranks: u16,
+    #[cfg_attr(not(feature = "encode-pivco"), allow(dead_code))]
+    pub(crate) max_len: u8,
 }
 
 impl Default for Table {
@@ -48,6 +50,7 @@ impl Default for Table {
             sched: [Rec::default(); 255],
             nsched: 0,
             nranks: 0,
+            max_len: 0,
         }
     }
 }
@@ -171,6 +174,13 @@ impl Table {
         self.block_size(counts)
     }
 
+    /// Conservative O(1) upper bound on encoded bytes for any `n`-byte block using this table.
+    #[cfg(feature = "encode-pivco")]
+    #[inline]
+    pub(crate) fn max_encoded_len(&self, n: usize) -> usize {
+        (n * usize::from(self.max_len)).div_ceil(8) + usize::from(self.nsched) * 3 + 16
+    }
+
     pub(crate) fn block_size(&self, h: &[u64]) -> Option<usize> {
         if !self.valid() {
             return None;
@@ -231,14 +241,18 @@ impl Table {
 
         let mut count = [0u16; MAX_CODE_LEN + 1];
         let mut base = [0u8; 16];
-        let (mut n, mut kraft) = (0usize, 0usize);
+        let (mut n, mut kraft, mut max_len) = (0usize, 0usize, 0u8);
         for ln in 1..=MAX_CODE_LEN {
             let c: usize = h.iter().map(|s| usize::from(s[ln])).sum();
             base[ln] = n as u8;
             count[ln] = c as u16;
             n += c;
             kraft += c << (MAX_CODE_LEN - ln);
+            if c != 0 {
+                max_len = ln as u8;
+            }
         }
+        self.max_len = max_len;
         let zeros: usize = h.iter().map(|s| usize::from(s[0])).sum();
         if n + zeros != 256 {
             return Err(ERR_CODE_LEN);

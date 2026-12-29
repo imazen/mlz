@@ -57,28 +57,6 @@ macro_rules! table64 {
 }
 
 #[attune(v4x, import_intrinsics)]
-fn st512_u16(_t: X64V4xToken, s: &mut [u8], off: u16, v: __m512i) {
-    if s.len() >= u16::MAX as usize + 64 {
-        let a: &mut [u8; 64] = (&mut s[off as usize..off as usize + 64])
-            .try_into()
-            .unwrap();
-        _mm512_storeu_si512(a, v);
-    } else {
-        st512(_t, s, off as usize, v);
-    }
-}
-
-#[attune(v4x, import_intrinsics)]
-fn ld512_u16(_t: X64V4xToken, s: &[u8], off: u16) -> __m512i {
-    if s.len() >= u16::MAX as usize + 64 {
-        let a: &[u8; 64] = s[off as usize..off as usize + 64].try_into().unwrap();
-        _mm512_loadu_si512(a)
-    } else {
-        ld512(_t, s, off as usize)
-    }
-}
-
-#[attune(v4x, import_intrinsics)]
 fn ld128_512(_t: X64V4xToken, s: &[u8], off: usize) -> __m128i {
     let a: &[u8; 16] = s[off..off + 16].try_into().unwrap();
     _mm_loadu_si128(a)
@@ -175,20 +153,6 @@ fn store_bm(bm: &mut [u8], off: usize, bits: u64, _lanes: usize) {
     bm[off..off + 8].copy_from_slice(&bits.to_le_bytes());
 }
 
-/// Bitmap-store counterpart of [`st512_u16`]. At 64 ranks per bitmap byte the
-/// largest u16-rank bitmap offset is below 8192.
-#[inline(always)]
-fn store_bm_u16(bm: &mut [u8], off: u16, bits: u64, lanes: usize) {
-    if bm.len() >= 8192 + 8 {
-        // Valid bitmap offsets are below 8192. The mask is a no-op for them and
-        // gives LLVM a power-of-two range proof for the fixed-width store.
-        let off = off & 0x1fff;
-        bm[off as usize..off as usize + 8].copy_from_slice(&bits.to_le_bytes());
-    } else {
-        store_bm(bm, off as usize, bits, lanes);
-    }
-}
-
 /// Sets `ranks[i] = s2r[src[i]]` and returns the largest rank written.
 #[attune(wrap, import_intrinsics)]
 pub(crate) fn gather_avx512(t: X64V4xToken, ranks: &mut [u8], src: &[u8], s2r: &[u8; 256]) -> u8 {
@@ -203,29 +167,39 @@ pub(crate) fn gather_avx512(t: X64V4xToken, ranks: &mut [u8], src: &[u8], s2r: &
         ld512(t, s2r, 192),
     ];
     let mut mx = _mm512_setzero_si512();
-    let mut i = 0usize;
-    while i + 128 <= n {
-        let r0 = lookup256_512(t, ld512(t, src, i), &lut);
-        let r1 = lookup256_512(t, ld512(t, src, i + 64), &lut);
-        st512(t, ranks, i, r0);
-        st512(t, ranks, i + 64, r1);
+    let ranks_n = &mut ranks[..n];
+    let (src128, src_rem) = src.as_chunks::<128>();
+    let (dst128, dst_rem) = ranks_n.as_chunks_mut::<128>();
+    for (s, d) in src128.iter().zip(dst128.iter_mut()) {
+        let r0 = lookup256_512(
+            t,
+            _mm512_loadu_si512(<&[u8; 64]>::try_from(&s[0..64]).unwrap()),
+            &lut,
+        );
+        let r1 = lookup256_512(
+            t,
+            _mm512_loadu_si512(<&[u8; 64]>::try_from(&s[64..128]).unwrap()),
+            &lut,
+        );
+        _mm512_storeu_si512(<&mut [u8; 64]>::try_from(&mut d[0..64]).unwrap(), r0);
+        _mm512_storeu_si512(<&mut [u8; 64]>::try_from(&mut d[64..128]).unwrap(), r1);
         mx = _mm512_max_epu8(_mm512_max_epu8(r0, r1), mx);
-        i += 128;
     }
-    if i + 64 <= n {
-        let r = lookup256_512(t, ld512(t, src, i), &lut);
+    let mut i = 0usize;
+    if src_rem.len() >= 64 {
+        let r = lookup256_512(t, ld512(t, src_rem, 0), &lut);
         mx = _mm512_max_epu8(r, mx);
-        st512(t, ranks, i, r);
-        i += 64;
+        st512(t, dst_rem, 0, r);
+        i = 64;
     }
     let mut tail_mx = 0u8;
-    if i < n {
-        let rem = n - i;
-        let x = ld512_padded(t, src, i, rem);
+    if i < src_rem.len() {
+        let rem = src_rem.len() - i;
+        let x = ld512_padded(t, src_rem, i, rem);
         let r = lookup256_512(t, x, &lut);
         let mut tmp = [0u8; 64];
         _mm512_storeu_si512(&mut tmp, r);
-        ranks[i..n].copy_from_slice(&tmp[..rem]);
+        dst_rem[i..].copy_from_slice(&tmp[..rem]);
         tail_mx = tmp[..rem].iter().copied().max().unwrap_or(0);
     }
     let y = _mm256_max_epu8(
@@ -257,42 +231,97 @@ pub(crate) fn part_full_avx512(
     assert!(n.div_ceil(8) + RANK_SLACK <= bm.len());
     let vt = _mm512_set1_epi8(thr as i8);
     let z0 = _mm512_set1_epi64(core::hint::black_box(0i64));
-    let (mut nr, mut nl) = (0u16, 0u16);
-    let (mut i, mut bi) = (0u16, 0u16);
-    // Counted loop, as upstream: the trip count form keeps the hot loop free of
-    // the overflow/end recalculation LLVM emits for `while i + 64 <= n`.
-    for _ in 0..n >> 6 {
-        let v = _mm512_or_si512(ld512_u16(t, ranks, i), z0);
-        let k = _mm512_mask_cmpgt_epu8_mask(u64::MAX, v, vt);
-        // Compare the inverse mask too. This is one more vector comparison than
-        // bitwise-notting k, but avoids the much slower k-mask GPR round trip.
-        let kl = _mm512_mask_cmple_epu8_mask(u64::MAX, v, vt);
-        store_bm_u16(bm, bi, k, 64);
-        let p = k.count_ones() as u16;
-        let rv = _mm512_mask_compress_epi8(v, k, v);
-        st512_u16(t, right, nr, rv);
-        nr += p;
-        let lv = _mm512_mask_compress_epi8(v, kl, v);
-        st512_u16(t, ranks, nl, lv);
-        nl += 64 - p;
-        i += 64;
-        bi += 8;
+    let steps = n >> 6;
+    let (mut nr, mut nl, mut i) = (0usize, 0usize, 0usize);
+    let (bm8s, _) = bm[..steps * 8].as_chunks_mut::<8>();
+    if ranks.len() >= u16::MAX as usize + 64 && right.len() >= u16::MAX as usize + 64 {
+        let ranks_w: &mut [u8; u16::MAX as usize + 64] =
+            (&mut ranks[..u16::MAX as usize + 64]).try_into().unwrap();
+        let right_w: &mut [u8; u16::MAX as usize + 64] =
+            (&mut right[..u16::MAX as usize + 64]).try_into().unwrap();
+        let (mut nr16, mut nl16, mut i16) = (0u16, 0u16, 0u16);
+        for bm8 in bm8s {
+            let v = _mm512_or_si512(
+                _mm512_loadu_si512(
+                    <&[u8; 64]>::try_from(&ranks_w[usize::from(i16)..usize::from(i16) + 64])
+                        .unwrap(),
+                ),
+                z0,
+            );
+            let k = _mm512_mask_cmpgt_epu8_mask(u64::MAX, v, vt);
+            let kl = _mm512_mask_cmple_epu8_mask(u64::MAX, v, vt);
+            *bm8 = k.to_le_bytes();
+            let p = k.count_ones() as u16;
+            let rv = _mm512_mask_compress_epi8(v, k, v);
+            _mm512_storeu_si512(
+                <&mut [u8; 64]>::try_from(&mut right_w[usize::from(nr16)..usize::from(nr16) + 64])
+                    .unwrap(),
+                rv,
+            );
+            nr16 += p;
+            let lv = _mm512_mask_compress_epi8(v, kl, v);
+            _mm512_storeu_si512(
+                <&mut [u8; 64]>::try_from(&mut ranks_w[usize::from(nl16)..usize::from(nl16) + 64])
+                    .unwrap(),
+                lv,
+            );
+            nl16 += 64 - p;
+            i16 += 64;
+        }
+        nr = usize::from(nr16);
+        nl = usize::from(nl16);
+        i = usize::from(i16);
+    } else {
+        for bm8 in bm8s {
+            let ic = i.min(n);
+            let v = _mm512_or_si512(
+                _mm512_loadu_si512(<&[u8; 64]>::try_from(&ranks[ic..ic + 64]).unwrap()),
+                z0,
+            );
+            let k = _mm512_mask_cmpgt_epu8_mask(u64::MAX, v, vt);
+            let kl = _mm512_mask_cmple_epu8_mask(u64::MAX, v, vt);
+            *bm8 = k.to_le_bytes();
+            let p = k.count_ones() as usize;
+            let rv = _mm512_mask_compress_epi8(v, k, v);
+            let rc = nr.min(n);
+            _mm512_storeu_si512(
+                <&mut [u8; 64]>::try_from(&mut right[rc..rc + 64]).unwrap(),
+                rv,
+            );
+            nr += p;
+            let lv = _mm512_mask_compress_epi8(v, kl, v);
+            let lc = nl.min(n);
+            _mm512_storeu_si512(
+                <&mut [u8; 64]>::try_from(&mut ranks[lc..lc + 64]).unwrap(),
+                lv,
+            );
+            nl += 64 - p;
+            i += 64;
+        }
     }
-    let rem = n - i as usize;
+    let rem = n - i;
     if rem != 0 {
         let kv = low64(rem);
-        let v = ld512_padded(t, ranks, i as usize, rem);
+        let v = ld512_padded(t, ranks, i, rem);
         let k = _mm512_mask_cmpgt_epu8_mask(kv, v, vt);
         let kl = _mm512_mask_cmple_epu8_mask(kv, v, vt);
-        store_bm_u16(bm, bi, k, rem);
-        let p = k.count_ones() as u16;
+        store_bm(bm, steps * 8, k, rem);
+        let p = k.count_ones() as usize;
         let rv = _mm512_mask_compress_epi8(v, k, v);
-        st512_u16(t, right, nr, rv);
+        let rc = nr.min(n);
+        _mm512_storeu_si512(
+            <&mut [u8; 64]>::try_from(&mut right[rc..rc + 64]).unwrap(),
+            rv,
+        );
         nr += p;
         let lv = _mm512_mask_compress_epi8(v, kl, v);
-        st512_u16(t, ranks, nl, lv);
+        let lc = nl.min(n);
+        _mm512_storeu_si512(
+            <&mut [u8; 64]>::try_from(&mut ranks[lc..lc + 64]).unwrap(),
+            lv,
+        );
     }
-    usize::from(nr)
+    nr
 }
 
 /// Writes the right compaction and bitmap of `ranks`, leaving `ranks` unchanged.
@@ -311,30 +340,60 @@ pub(crate) fn part_right_avx512(
     assert!(n.div_ceil(8) + RANK_SLACK <= bm.len());
     let vt = _mm512_set1_epi8(thr as i8);
     let z0 = _mm512_set1_epi64(core::hint::black_box(0i64));
-    let (mut nr, mut i, mut bi) = (0u16, 0u16, 0u16);
-    for _ in 0..n >> 6 {
-        let v = _mm512_or_si512(ld512_u16(t, ranks, i), z0);
-        let k = _mm512_mask_cmpgt_epu8_mask(u64::MAX, v, vt);
-        store_bm_u16(bm, bi, k, 64);
-        let p = k.count_ones() as u16;
-        let rv = _mm512_mask_compress_epi8(v, k, v);
-        st512_u16(t, right, nr, rv);
-        nr += p;
-        i += 64;
-        bi += 8;
+    let steps = n >> 6;
+    let mut nr = 0usize;
+    let (r64s, _) = ranks[..steps * 64].as_chunks::<64>();
+    let (bm8s, _) = bm[..steps * 8].as_chunks_mut::<8>();
+    if right.len() >= u16::MAX as usize + 64 {
+        let right_w: &mut [u8; u16::MAX as usize + 64] =
+            (&mut right[..u16::MAX as usize + 64]).try_into().unwrap();
+        let mut nr16 = 0u16;
+        for (r64, bm8) in r64s.iter().zip(bm8s.iter_mut()) {
+            let v = _mm512_or_si512(_mm512_loadu_si512(r64), z0);
+            let k = _mm512_mask_cmpgt_epu8_mask(u64::MAX, v, vt);
+            *bm8 = k.to_le_bytes();
+            let p = k.count_ones() as u16;
+            let rv = _mm512_mask_compress_epi8(v, k, v);
+            _mm512_storeu_si512(
+                <&mut [u8; 64]>::try_from(&mut right_w[usize::from(nr16)..usize::from(nr16) + 64])
+                    .unwrap(),
+                rv,
+            );
+            nr16 += p;
+        }
+        nr = usize::from(nr16);
+    } else {
+        for (r64, bm8) in r64s.iter().zip(bm8s.iter_mut()) {
+            let v = _mm512_or_si512(_mm512_loadu_si512(r64), z0);
+            let k = _mm512_mask_cmpgt_epu8_mask(u64::MAX, v, vt);
+            *bm8 = k.to_le_bytes();
+            let p = k.count_ones() as usize;
+            let rv = _mm512_mask_compress_epi8(v, k, v);
+            let rc = nr.min(n);
+            _mm512_storeu_si512(
+                <&mut [u8; 64]>::try_from(&mut right[rc..rc + 64]).unwrap(),
+                rv,
+            );
+            nr += p;
+        }
     }
-    let rem = n - i as usize;
+    let i = steps * 64;
+    let rem = n - i;
     if rem != 0 {
         let kv = low64(rem);
-        let v = ld512_padded(t, ranks, i as usize, rem);
+        let v = ld512_padded(t, ranks, i, rem);
         let k = _mm512_mask_cmpgt_epu8_mask(kv, v, vt);
-        store_bm_u16(bm, bi, k, rem);
-        let p = k.count_ones() as u16;
+        store_bm(bm, steps * 8, k, rem);
+        let p = k.count_ones() as usize;
         let rv = _mm512_mask_compress_epi8(v, k, v);
-        st512_u16(t, right, nr, rv);
+        let rc = nr.min(n);
+        _mm512_storeu_si512(
+            <&mut [u8; 64]>::try_from(&mut right[rc..rc + 64]).unwrap(),
+            rv,
+        );
         nr += p;
     }
-    usize::from(nr)
+    nr
 }
 
 /// Writes only the partition bitmap of `ranks` and returns the number of set bits.
@@ -351,21 +410,23 @@ pub(crate) fn part_none_avx512(
     assert!(n.div_ceil(8) + RANK_SLACK <= bm.len());
     let vt = _mm512_set1_epi8(thr as i8);
     let z0 = _mm512_set1_epi64(core::hint::black_box(0i64));
-    let (mut nr, mut i, mut bi) = (0usize, 0u16, 0u16);
-    for _ in 0..n >> 6 {
-        let v = _mm512_or_si512(ld512_u16(t, ranks, i), z0);
+    let steps = n >> 6;
+    let mut nr = 0usize;
+    let (r64s, _) = ranks[..steps * 64].as_chunks::<64>();
+    let (bm8s, _) = bm[..steps * 8].as_chunks_mut::<8>();
+    for (r64, bm8) in r64s.iter().zip(bm8s.iter_mut()) {
+        let v = _mm512_or_si512(_mm512_loadu_si512(r64), z0);
         let k = _mm512_mask_cmpgt_epu8_mask(u64::MAX, v, vt);
-        store_bm_u16(bm, bi, k, 64);
+        *bm8 = k.to_le_bytes();
         nr += k.count_ones() as usize;
-        i += 64;
-        bi += 8;
     }
-    let rem = n - i as usize;
+    let i = steps * 64;
+    let rem = n - i;
     if rem != 0 {
         let kv = low64(rem);
-        let v = ld512_padded(t, ranks, i as usize, rem);
+        let v = ld512_padded(t, ranks, i, rem);
         let k = _mm512_mask_cmpgt_epu8_mask(kv, v, vt);
-        store_bm_u16(bm, bi, k, rem);
+        store_bm(bm, steps * 8, k, rem);
         nr += k.count_ones() as usize;
     }
     nr
