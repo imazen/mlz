@@ -88,25 +88,13 @@ stream = ["alloc", "dep:zenhash"]
 simd = ["dep:archmage"]
 
 ## Opt-in runtime-dispatched AVX-512 (X64V4x: F/BW/VL/VBMI/VBMI2/VPOPCNTDQ)
-## for PivCo, SIMD chunk execution, transforms, rANS, and XXH3.
+## for PivCo, SIMD chunk execution, transforms, and XXH3.
 avx512 = ["simd", "archmage/avx512", "zenhash?/avx512"]
 
 ## Imazen extension: reversible 1D byte-plane & numeric transforms (`zsplit_f32`, `zsplit_bf16`,
-## `bss2`/`bss4`/`bss8`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`).
+## `zsplit_f16`, `bss2`/`bss4`/`bss8`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`).
 ## Works with zero heap allocation even without `alloc` (`core`-only `no_std`).
 ext-transforms = []
-
-## Imazen extension: ultra-small 4-stream order-0 byte rANS (`FlatRans16`).
-ext-rans-flat = ["alloc"]
-
-## Imazen extension: 16-lane interleaved SIMD rANS engine (order-0, 1D multi-context, core primitives).
-ext-rans-simd = ["alloc"]
-
-## Convenience umbrella for Imazen rANS backends.
-ext-rans = ["ext-rans-flat", "ext-rans-simd"]
-
-## Imazen extension: composable `ByteCodec` trait & self-describing `MLZX` extension envelope.
-ext-envelope = ["alloc"]
 
 [dependencies]
 enough = { version = "0.4.5", default-features = false }

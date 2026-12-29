@@ -11,7 +11,7 @@
 1. **Pure safe-Rust:** `#![forbid(unsafe_code)]` across the entire crate. SIMD kernels use `archmage` (`#[attune]`/`attuned!`) without ever exposing `archmage` types or tokens in the public API. Zero `magetypes` dependency in core MinLZ/PivCo.
 2. **Both `core`-only (`no_alloc`) AND full `alloc` (`whereat` + `how-far`) APIs — 100% additive:**
    - **Zero-`alloc` `core`-only layer** (works with `--no-default-features --features decode-classic` or `--features ext-transforms`, even on bare-metal `thumbv7em-none-eabihf` with no global allocator): `parse_block_header`, `decoded_block_len`, `ClassicDecoder`, and `ext::transforms::*` return `core::result::Result<T, Error>` and accept `Option<&dyn enough::Stop>`.
-   - **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`, `stream`, `ext-rans-*`, `ext-envelope`, `std`, `default`): `BlockDecoder`, `SimdBlockDecoder`, `pivco::*`, `BlockEncoder`, `StreamDecoder`, `StreamEncoder`, `ext::rans::*`, and `ext::envelope::*` return `core::result::Result<T, whereat::At<Error>>` (with `whereat::define_at_crate_info!()`) and accept `Option<&dyn how_far::Pulse>` (wrapping `enough::Stop` via `how_far::StopOnly`).
+   - **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`, `stream`, `std`, `default`): `BlockDecoder`, `SimdBlockDecoder`, `pivco::*`, `BlockEncoder`, `StreamDecoder`, and `StreamEncoder` return `core::result::Result<T, whereat::At<Error>>` (with `whereat::define_at_crate_info!()`) and accept `Option<&dyn how_far::Pulse>` (wrapping `enough::Stop` via `how_far::StopOnly`).
    - No Cargo feature ever changes an existing function's signature.
 3. **Compression-bomb & DoS hardening:**
    - Mandatory/configurable `max_output_size` and optional `max_expansion_ratio` checked *before* allocating output or scratch.
@@ -26,7 +26,7 @@
 5. **Strict wire separation:**
    - Standard MinLZ blocks start with `0x00`; MinLZ `.mz` streams start with `0xff 0x06 0x00 0x00 b"MinLz"`.
    - All `SimdOptions` tuning knobs (`shape_tables`, `small_chunks`, `literals_only`, `op_cost`, `tight_chunk_limit`, `no_overlap`, `split_cost`, `long_runs`) emit 100% standard MinLZ v1.1 wire blocks.
-   - Imazen extensions live strictly under `mlz::ext::*` + `ext-*` features, with optional `b"MLZX"` extension framing (`0x4d...`) that standard MinLZ decoders reject immediately.
+   - Imazen extensions live strictly under `mlz::ext::*` + `ext-*` features, exposing pure stateless transforms with zero custom wire formats so callers keep full control over container framing.
 
 ---
 
@@ -50,11 +50,7 @@ Default features: `default = ["std", "decode", "encode", "stream", "simd"]`.
 | `stream` | `alloc`, `zenhash` | Framed `.mz` streams (CRC-32C, chunk-interleaved XXH3-64, EOF, `0x40` Index, `StreamReadSeeker`, padding, user chunks, `std::thread::scope` concurrency) |
 | `simd` | `archmage` | Safe SIMD kernels (AVX2 V3, NEON, WASM128); disable for scalar + zero proc-macros |
 | `avx512` | `simd`, `archmage/avx512` | Opt-in AVX-512 V4x (`F/BW/VL/VBMI/VBMI2/VPOPCNTDQ`) + AVX-512 histogram |
-| `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`bss2/4/8`, `zsplit_f32/bf16/f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`) |
-| `ext-rans-flat` | `alloc` | Ultra-small 4-stream order-0 byte rANS (`FlatRans16`) |
-| `ext-rans-simd` | `alloc` | 16-lane interleaved SIMD rANS (order-0, 1D multi-context, core primitives) |
-| `ext-rans` | `ext-rans-flat`, `ext-rans-simd` | Imazen rANS umbrella |
-| `ext-envelope` | `alloc` | `ByteCodec` trait + self-describing `MLZX` extension frame |
+| `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`bss2/4/8`, `zsplit_f32/bf16/f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen` `u8`/`u16`/`u32`/`u64`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`) |
 
 ---
 
@@ -71,13 +67,9 @@ flowchart TB
     end
 
     subgraph Ext["Imazen Extensions (default-OFF ext-* features)"]
-        Xform["mlz::ext::transforms\nzsplit_f32/bf16, bss2/4/8, zigzag, delta, total_order, narrow"]
-        Rans["mlz::ext::rans\nFlatRans16 + 16-lane SimdRans16"]
-        Env["mlz::ext::envelope\nByteCodec trait + MLZX frame (0x4d...)"]
-        Xform --> Env
-        Rans --> Env
-        Pivco -.-> Env
-        Block -.-> Env
+        Xform["mlz::ext::transforms\nzsplit_f32/bf16/f16, bss2/4/8, zigzag, delta, total_order, narrow/widen"]
+        Xform -.-> Block
+        Xform -.-> Pivco
     end
 ```
 
@@ -101,9 +93,8 @@ src/
 ├── stream/                     # [stream]
 │   └── mod.rs, crc32c.rs, index.rs, io.rs, concurrent.rs
 └── ext/                        # [ext-*]
-    ├── mod.rs, envelope.rs
-    ├── transforms/{mod.rs, simd.rs, simd_x86.rs, simd_neon.rs, simd_wasm.rs}
-    └── rans/{mod.rs, flat.rs, simd.rs}
+    ├── mod.rs
+    └── transforms/{mod.rs, simd.rs, simd_x86.rs, simd_neon.rs, simd_wasm.rs}
 ```
 
 ---
@@ -117,7 +108,6 @@ Measured on `wasm32-unknown-unknown` `cdylib` (`opt-level = "z"`, `lto = "fat"`,
 | `ext-transforms` (`core`-only) | 366 B | 241 B |
 | `decode-classic` (`core`-only) | 4,055 B | 1,706 B |
 | `--all-features` calling `ClassicDecoder` only | 4,138 B | 1,726 B |
-| `ext-transforms,ext-rans-flat` | 3,862 B | 2,031 B |
 | `decode-pivco` (scalar) | 12,866 B | 5,501 B |
 | `decode-pivco,simd` (`+simd128`) | 32,697 B | 9,149 B |
 | `decode-simd` (scalar) | 29,624 B | 12,011 B |

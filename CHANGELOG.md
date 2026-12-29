@@ -26,8 +26,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `Limits` (`new`, `stream_default`, `strict`, `unbounded`) enforcing `max_output_size`, `max_block_size`, `max_expansion_ratio`, and skippable/empty-stream budgets prior to allocating output or scratch.
   - Fallible allocations everywhere (`bytemuck::allocation` + `try_reserve`), traced errors (`whereat::At<Error>` on `alloc`, bare `Error` on `core`-only), `ResourceEstimate`, and cooperative cancellation (`enough::Stop` on `core`, `how_far::Pulse` on `alloc`).
 - **Strictly separated opt-in extensions (off by default):**
-  - `ext-transforms` (`core`-only, `no_alloc`): reversible 1D transforms (`bss2`/`4`/`8`, `byte_shuffle`, `zsplit_f32`/`bf16`/`f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`, `block_transpose`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`).
-  - `ext-rans-flat` (`FlatRans16`) and `ext-rans-simd` (`SimdRans16` including 1D multi-context coding).
-  - `ext-envelope`: `ByteCodec` trait and self-describing `MLZX` frame encoder/decoder.
+  - `ext-transforms` (`core`-only, `no_alloc`, zero custom wire formats): reversible 1D transforms (`bss2`/`4`/`8`, `byte_shuffle`, `zsplit_f32`/`bf16`/`f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen` across `u8`/`u16`/`u32`/`u64`, `block_transpose`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`).
 - **Public API snapshots & release hygiene:**
   - Committed `docs/public-api/mlz{.txt,.features.txt,.internal.txt}` via detached `apidoc/` runner (`just api-doc` / `just api-doc-check`) and `codecov.yml`.

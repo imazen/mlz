@@ -22,9 +22,6 @@ fn simd_tiers_produce_bit_identical_encode_and_decode() {
     let data = Rng::make_structured(128 * 1024, 0x51A0_D157);
     let mut ref_comp: Option<Vec<u8>> = None;
 
-    #[cfg(feature = "ext-rans-simd")]
-    let mut ref_rans: Option<Vec<u8>> = None;
-
     #[cfg(feature = "ext-transforms")]
     let mut ref_transforms: Option<Vec<Vec<u8>>> = None;
 
@@ -142,21 +139,6 @@ fn simd_tiers_produce_bit_identical_encode_and_decode() {
                 } else {
                     ref_transforms = Some(outs);
                 }
-            }
-
-            // 4. ext::rans::SimdRans16 parity across all tiers!
-            #[cfg(feature = "ext-rans-simd")]
-            {
-                let mut sr = mlz::ext::rans::SimdRans16::new();
-                let r = sr.encode_block(&data, None).unwrap();
-                if let Some(ref expected) = ref_rans {
-                    assert_eq!(&r, expected, "SimdRans16 encode diverged on {perm}");
-                } else {
-                    ref_rans = Some(r.clone());
-                }
-                let mut back = vec![0u8; data.len()];
-                sr.decode_block_into(&r, &mut back, None).unwrap();
-                assert_eq!(back, data, "SimdRans16 decode diverged on {perm}");
             }
         },
     );

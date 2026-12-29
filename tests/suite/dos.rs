@@ -198,19 +198,5 @@ fn corrupt_mutations_never_panic() {
             let mut sdec = mlz::stream::StreamDecoder::new().with_max_output_size(Some(65_536));
             let _ = sdec.decode_to_vec(&junk, None);
         }
-        #[cfg(feature = "ext-rans-flat")]
-        {
-            let mut flat = mlz::ext::rans::FlatRans16::new()
-                .with_limits(Limits::new().with_max_output_size(Some(65_536)));
-            let _ = flat.decode_block_into(&junk, &mut scratch[..len], None);
-            let _ = flat.decode_framed(&junk, None);
-        }
-        #[cfg(feature = "ext-rans-simd")]
-        {
-            let mut sr = mlz::ext::rans::SimdRans16::new()
-                .with_limits(Limits::new().with_max_output_size(Some(65_536)));
-            let _ = sr.decode_block_into(&junk, &mut scratch[..len], None);
-            let _ = sr.decode_framed(&junk, None);
-        }
     }
 }

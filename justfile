@@ -17,9 +17,8 @@ test-matrix:
     cargo test --no-default-features --features decode-simd,encode-ultra,simd
     cargo test --no-default-features --features decode,encode,stream,simd
     cargo test --no-default-features --features ext-transforms
-    cargo test --no-default-features --features ext-rans-flat,ext-transforms
-    cargo test --no-default-features --features ext-rans,ext-transforms,simd
-    cargo test --no-default-features --features decode,encode,ext-transforms,ext-rans,ext-envelope,simd
+    cargo test --no-default-features --features ext-transforms,simd
+    cargo test --no-default-features --features decode,encode,ext-transforms,simd
     cargo test --all-features
 
 check-bare-metal:
@@ -35,11 +34,11 @@ check-wasm:
     cargo check --target wasm32-unknown-unknown --no-default-features --features decode-simd,simd
     cargo check --target wasm32-unknown-unknown --no-default-features --features decode,simd
     cargo check --target wasm32-unknown-unknown --no-default-features --features decode,stream,simd
-    cargo check --target wasm32-unknown-unknown --no-default-features --features ext-rans-flat,ext-transforms
-    cargo check --target wasm32-unknown-unknown --no-default-features --features decode,encode,ext-transforms,ext-rans,ext-envelope,simd
+    cargo check --target wasm32-unknown-unknown --no-default-features --features ext-transforms
+    cargo check --target wasm32-unknown-unknown --no-default-features --features decode,encode,ext-transforms,simd
     RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --no-default-features --features decode-pivco,simd
     RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --no-default-features --features decode-simd,simd
-    RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --no-default-features --features decode,encode,ext-transforms,ext-rans,ext-envelope,simd
+    RUSTFLAGS="-C target-feature=+simd128" cargo check --target wasm32-unknown-unknown --no-default-features --features decode,encode,ext-transforms,simd
 
 clippy:
     cargo clippy --all-targets -- -D warnings

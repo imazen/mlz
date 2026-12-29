@@ -31,10 +31,9 @@
 //!    [`parse_block_header`], [`decoded_block_len`], `ClassicDecoder`, and `ext::transforms::*`
 //!    return [`CoreResult<T>`] (`Result<T, Error>`) and accept `Option<&dyn enough::Stop>`.
 //! 2. **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`,
-//!    `stream`, `ext-rans-*`, `ext-envelope`, `std`, and `default`):
-//!    `BlockDecoder`, `SimdBlockDecoder`, `pivco`, `BlockEncoder`, `stream::*`, and
-//!    `ext::rans::*` return `Result<T>` (`Result<T, whereat::At<Error>>`) and accept
-//!    `Option<&dyn how_far::Pulse>`.
+//!    `stream`, `std`, and `default`):
+//!    `BlockDecoder`, `SimdBlockDecoder`, `pivco`, `BlockEncoder`, and `stream::*` return
+//!    `Result<T>` (`Result<T, whereat::At<Error>>`) and accept `Option<&dyn how_far::Pulse>`.
 //!
 //! # Quick start
 //!
@@ -63,12 +62,7 @@ whereat::define_at_crate_info!();
 
 pub mod block;
 pub mod error;
-#[cfg(any(
-    feature = "ext-transforms",
-    feature = "ext-rans-flat",
-    feature = "ext-rans-simd",
-    feature = "ext-envelope"
-))]
+#[cfg(feature = "ext-transforms")]
 pub mod ext;
 #[cfg(any(feature = "decode-pivco", feature = "encode-pivco"))]
 pub mod pivco;

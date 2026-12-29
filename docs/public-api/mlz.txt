@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: mlz.txt 406 lines (supported surface) | mlz.features.txt 113 added (features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-envelope,ext-rans,ext-rans-flat,ext-rans-simd,ext-transforms,simd,std,stream) | mlz.internal.txt 28 lines (28 hidden + 0 excluded-feature)
+# files: mlz.txt 406 lines (supported surface) | mlz.features.txt 59 added (features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-transforms,simd,std,stream) | mlz.internal.txt 23 lines (23 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary

@@ -9,16 +9,15 @@
 
 ## summary
 #
-#   inherent methods                           11
-#   trait roster entries (type × trait)        17
+#   inherent methods                           10
+#   trait roster entries (type × trait)        13
 #
 # per-module pub lines:
 #   (root)                            2
 #   error                             5
-#   ext                               1
 #   stream                            3
 
-## items (11 lines)
+## items (10 lines)
 
 pub fn SimdOptions::assert_fields_are_eq(&self)
 pub fn StreamIndex::assert_fields_are_eq(&self)
@@ -27,12 +26,11 @@ pub fn error::DecodeOutcome::assert_fields_are_eq(&self)
 pub fn error::Error::assert_fields_are_eq(&self)
 pub fn error::Limits::assert_fields_are_eq(&self)
 pub fn error::ResourceEstimate::assert_fields_are_eq(&self)
-pub fn ext::envelope::EnvelopeHeader::assert_fields_are_eq(&self)
 pub fn stream::OffsetPair::assert_fields_are_eq(&self)
 pub fn stream::StreamConfig::assert_fields_are_eq(&self)
 pub fn stream::StreamHeader::assert_fields_are_eq(&self)
 
-## trait impls (17 types)
+## trait impls (13 types)
 
 Level: TrivialClone
 SimdOptions: TrivialClone
@@ -43,10 +41,6 @@ error::DecodeOutcome: TrivialClone
 error::Error: TrivialClone
 error::Limits: TrivialClone
 error::ResourceEstimate: TrivialClone
-ext::envelope::CodecId: TrivialClone
-ext::envelope::EnvelopeHeader: TrivialClone
-ext::envelope::StoredCodec: TrivialClone
-ext::envelope::TransformId: TrivialClone
 ext::transforms::BytePlaneOrder: TrivialClone
 stream::OffsetPair: TrivialClone
 stream::StreamConfig: TrivialClone

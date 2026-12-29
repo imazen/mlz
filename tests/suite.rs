@@ -23,14 +23,7 @@ mod blocks;
 #[cfg(all(feature = "decode", feature = "encode", feature = "stream"))]
 #[path = "suite/dos.rs"]
 mod dos;
-#[cfg(all(
-    feature = "decode",
-    feature = "encode",
-    feature = "ext-transforms",
-    feature = "ext-rans-flat",
-    feature = "ext-rans-simd",
-    feature = "ext-envelope"
-))]
+#[cfg(feature = "ext-transforms")]
 #[path = "suite/ext.rs"]
 mod ext;
 #[cfg(all(

@@ -1,5 +1,5 @@
 # mlz public API — additions from non-default features
-# features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-envelope,ext-rans,ext-rans-flat,ext-rans-simd,ext-transforms,simd,std,stream
+# features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-transforms,simd,std,stream
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,75 +9,20 @@
 
 ## summary
 #
-#   pub modules                                 4
-#   pub types (struct/enum/trait/alias)         9
-#   pub consts/statics                         10
-#   free functions                             47
-#   inherent methods                           15
-#   enum variants                              16
-#   trait roster entries (type × trait)        52
-#   auto-trait-complete types                   5
-#   auto-trait exceptions                       3
+#   pub modules                                 2
+#   pub types (struct/enum/trait/alias)         1
+#   free functions                             52
+#   enum variants                               2
+#   trait roster entries (type × trait)         8
+#   auto-trait-complete types                   1
 #
 # per-module pub lines:
-#   (root)                            9
-#   ext                              92
+#   (root)                            1
+#   ext                              56
 
-## items (101 lines)
+## items (57 lines)
 
 pub mod ext
-pub mod ext::envelope
-#[non_exhaustive] #[repr(u8)] pub enum ext::envelope::CodecId
-pub ext::envelope::CodecId::FlatRans16 = 2
-pub ext::envelope::CodecId::MinLzBlock = 1
-pub ext::envelope::CodecId::SimdRans16 = 3
-pub ext::envelope::CodecId::Stored = 0
-#[non_exhaustive] #[repr(u8)] pub enum ext::envelope::TransformId
-pub ext::envelope::TransformId::Bss2 = 1
-pub ext::envelope::TransformId::Bss4 = 2
-pub ext::envelope::TransformId::Bss8 = 3
-pub ext::envelope::TransformId::DeltaU8 = 7
-pub ext::envelope::TransformId::FloatTotalOrderF32 = 8
-pub ext::envelope::TransformId::FloatTotalOrderF64 = 9
-pub ext::envelope::TransformId::None = 0
-pub ext::envelope::TransformId::ZigzagI8 = 6
-pub ext::envelope::TransformId::ZsplitBf16 = 5
-pub ext::envelope::TransformId::ZsplitF32 = 4
-#[non_exhaustive] pub struct ext::envelope::EnvelopeHeader
-pub const fn ext::envelope::EnvelopeHeader::codec(&self) -> ext::envelope::CodecId
-pub const fn ext::envelope::EnvelopeHeader::is_multi_plane(&self) -> bool
-pub const fn ext::envelope::EnvelopeHeader::transform(&self) -> ext::envelope::TransformId
-pub const fn ext::envelope::EnvelopeHeader::uncompressed_len(&self) -> usize
-pub struct ext::envelope::MinLzBlockCodec
-pub fn ext::envelope::MinLzBlockCodec::new(Level) -> Self
-pub fn ext::envelope::MinLzBlockCodec::with_limits(self, error::Limits) -> Self
-pub struct ext::envelope::StoredCodec
-pub const ext::envelope::MLZX_MAGIC: &[u8; 4]
-pub trait ext::envelope::ByteCodec
-pub fn ext::envelope::ByteCodec::codec_id(&self) -> ext::envelope::CodecId
-pub fn ext::envelope::ByteCodec::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
-pub fn ext::envelope::ByteCodec::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::envelope::decode_envelope(&[u8], error::Limits, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::envelope::encode_envelope<C: ext::envelope::ByteCodec>(&[u8], ext::envelope::TransformId, &mut C, bool, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::envelope::parse_envelope_header(&[u8]) -> error::Result<ext::envelope::EnvelopeHeader>
-pub mod ext::rans
-pub struct ext::rans::FlatRans16
-pub fn ext::rans::FlatRans16::decode_block_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
-pub fn ext::rans::FlatRans16::decode_framed(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::rans::FlatRans16::encode_block(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::rans::FlatRans16::encode_framed(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub const fn ext::rans::FlatRans16::new() -> Self
-pub const fn ext::rans::FlatRans16::with_limits(self, error::Limits) -> Self
-pub struct ext::rans::SimdRans16
-pub fn ext::rans::SimdRans16::decode_block_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
-pub fn ext::rans::SimdRans16::decode_framed(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::rans::SimdRans16::decode_nctx_into(&mut self, &[u8], &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
-pub fn ext::rans::SimdRans16::encode_block(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::rans::SimdRans16::encode_framed(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub fn ext::rans::SimdRans16::encode_nctx(&self, &[u8], &[u8], usize, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
-pub const fn ext::rans::SimdRans16::new() -> Self
-pub const fn ext::rans::SimdRans16::with_limits(self, error::Limits) -> Self
-pub const ext::rans::MAX_CONTEXTS: usize
 pub mod ext::transforms
 #[non_exhaustive] pub enum ext::transforms::BytePlaneOrder
 pub ext::transforms::BytePlaneOrder::LsbFirst
@@ -106,8 +51,16 @@ pub fn ext::transforms::float_total_order_f64_decode(&[u8], &mut [u8]) -> error:
 pub fn ext::transforms::float_total_order_f64_encode(&[u8], &mut [u8]) -> error::CoreResult<()>
 pub fn ext::transforms::narrow_u16_to_u8(&[u8], &mut [u8]) -> error::CoreResult<bool>
 pub fn ext::transforms::narrow_u32_to_u16(&[u8], &mut [u8]) -> error::CoreResult<bool>
+pub fn ext::transforms::narrow_u32_to_u8(&[u8], &mut [u8]) -> error::CoreResult<bool>
+pub fn ext::transforms::narrow_u64_to_u16(&[u8], &mut [u8]) -> error::CoreResult<bool>
+pub fn ext::transforms::narrow_u64_to_u32(&[u8], &mut [u8]) -> error::CoreResult<bool>
+pub fn ext::transforms::narrow_u64_to_u8(&[u8], &mut [u8]) -> error::CoreResult<bool>
 pub fn ext::transforms::widen_u16_to_u32(&[u8], &mut [u8]) -> error::CoreResult<()>
+pub fn ext::transforms::widen_u16_to_u64(&[u8], &mut [u8]) -> error::CoreResult<()>
+pub fn ext::transforms::widen_u32_to_u64(&[u8], &mut [u8]) -> error::CoreResult<()>
 pub fn ext::transforms::widen_u8_to_u16(&[u8], &mut [u8]) -> error::CoreResult<()>
+pub fn ext::transforms::widen_u8_to_u32(&[u8], &mut [u8]) -> error::CoreResult<()>
+pub fn ext::transforms::widen_u8_to_u64(&[u8], &mut [u8]) -> error::CoreResult<()>
 pub fn ext::transforms::zigzag_decode_i16(&[u8], &mut [u8]) -> error::CoreResult<()>
 pub fn ext::transforms::zigzag_decode_i32(&[u8], &mut [u8]) -> error::CoreResult<()>
 pub fn ext::transforms::zigzag_decode_i64(&[u8], &mut [u8]) -> error::CoreResult<()>
@@ -127,20 +80,10 @@ pub fn ext::transforms::zsplit_f16(&[u8], &mut [u8], &mut [u8], &mut [u8], &mut 
 pub fn ext::transforms::zsplit_f32(&[u8], &mut [u8], &mut [u8], &mut [u8], &mut [u8]) -> error::CoreResult<()>
 pub fn ext::transforms::zsplit_f32_contiguous(&[u8], &mut [u8]) -> error::CoreResult<()>
 
-## trait impls (8 types)
+## trait impls (1 types)
 
-ext::envelope::CodecId: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-ext::envelope::EnvelopeHeader: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-ext::envelope::MinLzBlockCodec: Debug, Forget, Move, ext::envelope::ByteCodec
-ext::envelope::StoredCodec: Clone, Copy, Debug, Default, Forget, Move, ext::envelope::ByteCodec
-ext::envelope::TransformId: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-ext::rans::FlatRans16: Debug, Default, Forget, Move, ext::envelope::ByteCodec
-ext::rans::SimdRans16: Debug, Default, Forget, Move, ext::envelope::ByteCodec
 ext::transforms::BytePlaneOrder: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 
 ## auto traits
 
-5 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-ext::envelope::MinLzBlockCodec: !Freeze !Send !Sync !Unpin !UnwindSafe
-ext::rans::FlatRans16: !Freeze !Send !Sync !Unpin !UnwindSafe
-ext::rans::SimdRans16: !Freeze !Send !Sync !Unpin !UnwindSafe
+1 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

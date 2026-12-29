@@ -14,18 +14,11 @@
 
 //! Strictly separated opt-in Imazen extensions (all default-OFF).
 //!
-//! Nothing in this module alters MinLZ v1.1 wire compatibility:
-//! - [`transforms`] (`ext-transforms`, `core`-only `no_alloc`): reversible 1D byte-plane &
-//!   numeric transforms (`bss2`/`bss4`/`bss8`, `zsplit_f32`, `zsplit_bf16`, `zsplit_f16`,
-//!   `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`, `block_transpose`).
-//! - [`rans`] (`ext-rans-flat`, `ext-rans-simd`): pure safe-Rust 4-stream `FlatRans16` and
-//!   16-lane interleaved SIMD `SimdRans16` entropy coders.
-//! - [`envelope`] (`ext-envelope`): composable `ByteCodec` trait and self-describing `MLZX`
-//!   transform + codec framing.
+//! Nothing in this module alters MinLZ v1.1 wire compatibility or introduces custom container
+//! wire formats:
+//! - [`transforms`] (`ext-transforms`, `core`-only `no_alloc`): pure stateless reversible 1D
+//!   byte-plane & numeric transforms (`bss2`/`bss4`/`bss8`, `zsplit_f32`, `zsplit_bf16`,
+//!   `zsplit_f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen`, `block_transpose`).
 
-#[cfg(feature = "ext-envelope")]
-pub mod envelope;
-#[cfg(any(feature = "ext-rans-flat", feature = "ext-rans-simd"))]
-pub mod rans;
 #[cfg(feature = "ext-transforms")]
 pub mod transforms;

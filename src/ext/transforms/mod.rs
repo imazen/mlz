@@ -1133,6 +1133,176 @@ pub fn widen_u16_to_u32(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
     Ok(())
 }
 
+/// Losslessly narrows little-endian `u32` values in `src` to `u8` in `dst` if bytes 1..4 are 0.
+pub fn narrow_u32_to_u8(src: &[u8], dst: &mut [u8]) -> CoreResult<bool> {
+    let n = check_multiple(
+        src.len(),
+        4,
+        "narrow_u32_to_u8 length must be multiple of 4",
+    )?;
+    if dst.len() != n {
+        return Err(Error::InsufficientSpace {
+            needed: n,
+            available: dst.len(),
+        });
+    }
+    let mut hi_or = 0u8;
+    for (quad, out) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
+        *out = quad[0];
+        hi_or |= quad[1] | quad[2] | quad[3];
+    }
+    Ok(hi_or == 0)
+}
+
+/// Zero-extends `u8` values in `src` back into little-endian `u32` bytes in `dst`.
+pub fn widen_u8_to_u32(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
+    if dst.len() != src.len() * 4 {
+        return Err(Error::InsufficientSpace {
+            needed: src.len() * 4,
+            available: dst.len(),
+        });
+    }
+    for (&b, out) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+        *out = [b, 0, 0, 0];
+    }
+    Ok(())
+}
+
+/// Losslessly narrows little-endian `u64` values in `src` to `u8` in `dst` if bytes 1..8 are 0.
+pub fn narrow_u64_to_u8(src: &[u8], dst: &mut [u8]) -> CoreResult<bool> {
+    let n = check_multiple(
+        src.len(),
+        8,
+        "narrow_u64_to_u8 length must be multiple of 8",
+    )?;
+    if dst.len() != n {
+        return Err(Error::InsufficientSpace {
+            needed: n,
+            available: dst.len(),
+        });
+    }
+    let mut hi_or = 0u8;
+    for (oct, out) in src.as_chunks::<8>().0.iter().zip(dst.iter_mut()) {
+        *out = oct[0];
+        hi_or |= oct[1] | oct[2] | oct[3] | oct[4] | oct[5] | oct[6] | oct[7];
+    }
+    Ok(hi_or == 0)
+}
+
+/// Zero-extends `u8` values in `src` back into little-endian `u64` bytes in `dst`.
+pub fn widen_u8_to_u64(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
+    if dst.len() != src.len() * 8 {
+        return Err(Error::InsufficientSpace {
+            needed: src.len() * 8,
+            available: dst.len(),
+        });
+    }
+    for (&b, out) in src.iter().zip(dst.as_chunks_mut::<8>().0) {
+        *out = [b, 0, 0, 0, 0, 0, 0, 0];
+    }
+    Ok(())
+}
+
+/// Losslessly narrows little-endian `u64` values in `src` to `u16` in `dst` if bytes 2..8 are 0.
+pub fn narrow_u64_to_u16(src: &[u8], dst: &mut [u8]) -> CoreResult<bool> {
+    let n = check_multiple(
+        src.len(),
+        8,
+        "narrow_u64_to_u16 length must be multiple of 8",
+    )?;
+    if dst.len() != n * 2 {
+        return Err(Error::InsufficientSpace {
+            needed: n * 2,
+            available: dst.len(),
+        });
+    }
+    let mut hi_or = 0u8;
+    for (oct, out) in src
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<2>().0)
+    {
+        *out = [oct[0], oct[1]];
+        hi_or |= oct[2] | oct[3] | oct[4] | oct[5] | oct[6] | oct[7];
+    }
+    Ok(hi_or == 0)
+}
+
+/// Zero-extends little-endian `u16` values in `src` back into little-endian `u64` bytes in `dst`.
+pub fn widen_u16_to_u64(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
+    let n = check_multiple(
+        src.len(),
+        2,
+        "widen_u16_to_u64 length must be multiple of 2",
+    )?;
+    if dst.len() != n * 8 {
+        return Err(Error::InsufficientSpace {
+            needed: n * 8,
+            available: dst.len(),
+        });
+    }
+    for (pair, out) in src
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<8>().0)
+    {
+        *out = [pair[0], pair[1], 0, 0, 0, 0, 0, 0];
+    }
+    Ok(())
+}
+
+/// Losslessly narrows little-endian `u64` values in `src` to `u32` in `dst` if bytes 4..8 are 0.
+pub fn narrow_u64_to_u32(src: &[u8], dst: &mut [u8]) -> CoreResult<bool> {
+    let n = check_multiple(
+        src.len(),
+        8,
+        "narrow_u64_to_u32 length must be multiple of 8",
+    )?;
+    if dst.len() != n * 4 {
+        return Err(Error::InsufficientSpace {
+            needed: n * 4,
+            available: dst.len(),
+        });
+    }
+    let mut hi_or = 0u8;
+    for (oct, out) in src
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        *out = [oct[0], oct[1], oct[2], oct[3]];
+        hi_or |= oct[4] | oct[5] | oct[6] | oct[7];
+    }
+    Ok(hi_or == 0)
+}
+
+/// Zero-extends little-endian `u32` values in `src` back into little-endian `u64` bytes in `dst`.
+pub fn widen_u32_to_u64(src: &[u8], dst: &mut [u8]) -> CoreResult<()> {
+    let n = check_multiple(
+        src.len(),
+        4,
+        "widen_u32_to_u64 length must be multiple of 4",
+    )?;
+    if dst.len() != n * 8 {
+        return Err(Error::InsufficientSpace {
+            needed: n * 8,
+            available: dst.len(),
+        });
+    }
+    for (quad, out) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<8>().0)
+    {
+        *out = [quad[0], quad[1], quad[2], quad[3], 0, 0, 0, 0];
+    }
+    Ok(())
+}
+
 /// Transposes fixed-size `block_stride`-byte records so lane `p in 0..block_stride` is contiguous
 /// across all blocks (e.g., `block_stride = 32` for Q8_0 quantized weight lanes).
 pub fn block_transpose(src: &[u8], dst: &mut [u8], block_stride: usize) -> CoreResult<()> {
