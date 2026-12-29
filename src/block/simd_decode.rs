@@ -56,6 +56,7 @@ struct Lits {
 }
 
 pub(crate) struct SimdDecoder {
+    #[cfg(not(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")))]
     tier: Tier,
     t: Tables,
     lits: Lits,
@@ -216,6 +217,11 @@ const LIT_WIN_SLACK: usize = 32768 + 320;
 impl SimdDecoder {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(not(all(
+                feature = "simd",
+                target_arch = "wasm32",
+                target_feature = "simd128"
+            )))]
             tier: Tier::best(),
             t: Tables::default(),
             lits: Lits::default(),
@@ -429,7 +435,16 @@ impl SimdDecoder {
             pos: 0,
             end: end - n - t,
         };
-        let tier = self.tier;
+        let tier = {
+            #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                Tier::best()
+            }
+            #[cfg(not(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                self.tier
+            }
+        };
         let mut i = 0usize;
         while let Some((&flags, recs)) = r.recs.split_first() {
             if let Some(p) = pulse {

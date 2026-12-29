@@ -20,7 +20,7 @@
 
 use archmage::prelude::*;
 
-use super::decode::ExecBufs;
+use super::decode::{ExecBufs, MergeShuf};
 use super::scalar::{select_out, select_src_out};
 use super::{ARENA_SLACK, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128, OP_V512, OP_VV, Op, load16};
 
@@ -36,40 +36,30 @@ macro_rules! unroll8 {
     };
 }
 
-#[repr(align(64))]
-struct Avx2Shuf([[[u8; 16]; 256]; 2]);
-
-static AVX2_SHUF: Avx2Shuf = Avx2Shuf(avx2_merge_tabs());
-
-const fn avx2_merge_tabs() -> [[[u8; 16]; 256]; 2] {
-    let mut t = [[[0u8; 16]; 256]; 2];
-    let mut m = 0;
-    while m < 256 {
+/// Lazily initializes the 8 KiB AVX2 merge shuffle table inside `pivco::Decoder`
+/// so zero static `.rodata` bytes are embedded in linked binaries.
+#[inline(never)]
+pub(crate) fn init_merge_shuf(t: &mut MergeShuf) {
+    for m in 0..256usize {
         let pop = (m as u32).count_ones() as u8;
         let (mut rs, mut rc) = (0u8, 0u8);
-        let mut i = 0;
-        while i < 8 {
+        for i in 0..8usize {
             if (m >> i) & 1 != 0 {
                 (t[0][m][i], rs) = (rs, rs + 1);
             } else {
                 (t[0][m][i], rc) = (255 - rc, rc + 1);
             }
             t[0][m][8 + i] = pop;
-            i += 1;
         }
         (rs, rc) = (0, 0);
-        i = 0;
-        while i < 8 {
+        for i in 0..8usize {
             if (m >> i) & 1 != 0 {
                 (t[1][m][8 + i], rs) = (rs, rs + 1);
             } else {
                 (t[1][m][8 + i], rc) = (247 - rc, rc + 1);
             }
-            i += 1;
         }
-        m += 1;
     }
-    t
 }
 
 /// Natural-layout AVX2 unpack tables for `D = 2..=7`:
@@ -122,9 +112,14 @@ fn tail_bits_u64(bm: &[u8], off: usize, rem: usize) -> u64 {
 // ============================================================================
 
 #[attune(wrap, import_intrinsics)]
-pub(crate) fn exec_avx2(t: X64V3Token, ops: &[Op], bufs: &mut ExecBufs<'_>) -> Result<(), usize> {
+pub(crate) fn exec_avx2(
+    t: X64V3Token,
+    ops: &[Op],
+    bufs: &mut ExecBufs<'_>,
+    shuf: &MergeShuf,
+) -> Result<(), usize> {
     for (i, op) in ops.iter().enumerate() {
-        if !exec_op_avx2(t, bufs, op) {
+        if !exec_op_avx2(t, bufs, op, shuf) {
             return Err(i);
         }
     }
@@ -132,9 +127,9 @@ pub(crate) fn exec_avx2(t: X64V3Token, ops: &[Op], bufs: &mut ExecBufs<'_>) -> R
 }
 
 #[attune(v3, import_intrinsics)]
-fn shuf16_v3(_t: X64V3Token, m: u32, sh: u32) -> __m128i {
-    let a = _mm_loadu_si128(&AVX2_SHUF.0[0][((m >> sh) & 0xFF) as usize]);
-    let b = _mm_loadu_si128(&AVX2_SHUF.0[1][((m >> (sh + 8)) & 0xFF) as usize]);
+fn shuf16_v3(_t: X64V3Token, shuf: &MergeShuf, m: u32, sh: u32) -> __m128i {
+    let a = _mm_loadu_si128(&shuf[0][((m >> sh) & 0xFF) as usize]);
+    let b = _mm_loadu_si128(&shuf[1][((m >> (sh + 8)) & 0xFF) as usize]);
     _mm_add_epi8(a, b)
 }
 
@@ -211,7 +206,7 @@ fn sll16_v3(_t: X64V3Token, v: __m256i, n: usize) -> __m256i {
 }
 
 #[attune(v3, import_intrinsics)]
-fn exec_op_avx2(t: X64V3Token, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
+fn exec_op_avx2(t: X64V3Token, bufs: &mut ExecBufs<'_>, op: &Op, shuf: &MergeShuf) -> bool {
     let (k, d, bm_off, out_off) = (
         op.k as usize,
         usize::from(op.d),
@@ -241,9 +236,9 @@ fn exec_op_avx2(t: X64V3Token, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
             let r: &[u8; WIN32_LEN] = src_buf[ro..ro + WIN32_LEN].try_into().unwrap();
             let nr = if vv {
                 let l: &[u8; WIN32_LEN] = src_buf[lo..lo + WIN32_LEN].try_into().unwrap();
-                merge_vv_v3(t, out, bm, l, r)
+                merge_vv_v3(t, shuf, out, bm, l, r)
             } else {
-                merge_cv_v3(t, out, bm, r, op.p)
+                merge_cv_v3(t, shuf, out, bm, r, op.p)
             };
             nr == op.kr as usize
         }
@@ -330,6 +325,7 @@ fn exec_op_avx2(t: X64V3Token, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
 #[inline(never)]
 fn merge_vv_v3(
     t: X64V3Token,
+    shuf: &MergeShuf,
     out: &mut [u8],
     bm: &[u8],
     l: &[u8; WIN32_LEN],
@@ -345,7 +341,7 @@ fn merge_vv_v3(
     let (bm8, _) = bm_main.as_chunks::<8>();
     for (o, b) in out64.iter_mut().zip(bm8) {
         let m0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
-        let x0 = shuf16_v3(t, m0, 0);
+        let x0 = shuf16_v3(t, shuf, m0, 0);
         let y0 = _mm_shuffle_epi8(ld128_win(t, r, ri), x0);
         let z0 = _mm_shuffle_epi8(ld128_win(t, l, li), _mm_xor_si128(x0, ones128));
         _mm_storeu_si128(
@@ -356,7 +352,7 @@ fn merge_vv_v3(
         ri += pc0;
         li += 16 - pc0;
 
-        let x1 = shuf16_v3(t, m0, 16);
+        let x1 = shuf16_v3(t, shuf, m0, 16);
         let y1 = _mm_shuffle_epi8(ld128_win(t, r, ri), x1);
         let z1 = _mm_shuffle_epi8(ld128_win(t, l, li), _mm_xor_si128(x1, ones128));
         _mm_storeu_si128(
@@ -368,7 +364,7 @@ fn merge_vv_v3(
         li += 16 - pc1;
 
         let m1 = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        let x2 = shuf16_v3(t, m1, 0);
+        let x2 = shuf16_v3(t, shuf, m1, 0);
         let y2 = _mm_shuffle_epi8(ld128_win(t, r, ri), x2);
         let z2 = _mm_shuffle_epi8(ld128_win(t, l, li), _mm_xor_si128(x2, ones128));
         _mm_storeu_si128(
@@ -379,7 +375,7 @@ fn merge_vv_v3(
         ri += pc2;
         li += 16 - pc2;
 
-        let x3 = shuf16_v3(t, m1, 16);
+        let x3 = shuf16_v3(t, shuf, m1, 16);
         let y3 = _mm_shuffle_epi8(ld128_win(t, r, ri), x3);
         let z3 = _mm_shuffle_epi8(ld128_win(t, l, li), _mm_xor_si128(x3, ones128));
         _mm_storeu_si128(
@@ -394,7 +390,7 @@ fn merge_vv_v3(
     let (mut oi, mut bi) = (0usize, 0usize);
     while out_rest.len() - oi >= 16 {
         let m = u32::from(load16(bm_rest, bi));
-        let x = shuf16_v3(t, m, 0);
+        let x = shuf16_v3(t, shuf, m, 0);
         let y = _mm_shuffle_epi8(ld128_win(t, r, ri), x);
         let z = _mm_shuffle_epi8(ld128_win(t, l, li), _mm_xor_si128(x, ones128));
         st128_v3(t, out_rest, oi, _mm_or_si128(y, z));
@@ -407,7 +403,7 @@ fn merge_vv_v3(
     let rem = k & 15;
     if rem != 0 {
         let m = tail_bits_u64(bm_rest, bi, rem) as u32;
-        let x = shuf16_v3(t, m, 0);
+        let x = shuf16_v3(t, shuf, m, 0);
         let y = _mm_shuffle_epi8(ld128_win(t, r, ri), x);
         let z = _mm_shuffle_epi8(ld128_win(t, l, li), _mm_xor_si128(x, ones128));
         let mut tmp = [0u8; 16];
@@ -420,7 +416,14 @@ fn merge_vv_v3(
 
 #[attune(v3, import_intrinsics)]
 #[inline(never)]
-fn merge_cv_v3(t: X64V3Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN32_LEN], c: u8) -> usize {
+fn merge_cv_v3(
+    t: X64V3Token,
+    shuf: &MergeShuf,
+    out: &mut [u8],
+    bm: &[u8],
+    r: &[u8; WIN32_LEN],
+    c: u8,
+) -> usize {
     let k = out.len();
     let cv128 = _mm_set1_epi8(c as i8);
     let mut ri = 0usize;
@@ -431,7 +434,7 @@ fn merge_cv_v3(t: X64V3Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN32_LEN], c:
     let (bm8, _) = bm_main.as_chunks::<8>();
     for (o, b) in out64.iter_mut().zip(bm8) {
         let m0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
-        let x0 = shuf16_v3(t, m0, 0);
+        let x0 = shuf16_v3(t, shuf, m0, 0);
         let y0 = _mm_shuffle_epi8(ld128_win(t, r, ri), x0);
         _mm_storeu_si128(
             <&mut [u8; 16]>::try_from(&mut o[0..16]).unwrap(),
@@ -439,7 +442,7 @@ fn merge_cv_v3(t: X64V3Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN32_LEN], c:
         );
         ri += (m0 & 0xFFFF).count_ones() as usize;
 
-        let x1 = shuf16_v3(t, m0, 16);
+        let x1 = shuf16_v3(t, shuf, m0, 16);
         let y1 = _mm_shuffle_epi8(ld128_win(t, r, ri), x1);
         _mm_storeu_si128(
             <&mut [u8; 16]>::try_from(&mut o[16..32]).unwrap(),
@@ -448,7 +451,7 @@ fn merge_cv_v3(t: X64V3Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN32_LEN], c:
         ri += (m0 >> 16).count_ones() as usize;
 
         let m1 = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        let x2 = shuf16_v3(t, m1, 0);
+        let x2 = shuf16_v3(t, shuf, m1, 0);
         let y2 = _mm_shuffle_epi8(ld128_win(t, r, ri), x2);
         _mm_storeu_si128(
             <&mut [u8; 16]>::try_from(&mut o[32..48]).unwrap(),
@@ -456,7 +459,7 @@ fn merge_cv_v3(t: X64V3Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN32_LEN], c:
         );
         ri += (m1 & 0xFFFF).count_ones() as usize;
 
-        let x3 = shuf16_v3(t, m1, 16);
+        let x3 = shuf16_v3(t, shuf, m1, 16);
         let y3 = _mm_shuffle_epi8(ld128_win(t, r, ri), x3);
         _mm_storeu_si128(
             <&mut [u8; 16]>::try_from(&mut o[48..64]).unwrap(),
@@ -468,7 +471,7 @@ fn merge_cv_v3(t: X64V3Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN32_LEN], c:
     let (mut oi, mut bi) = (0usize, 0usize);
     while out_rest.len() - oi >= 16 {
         let m = u32::from(load16(bm_rest, bi));
-        let x = shuf16_v3(t, m, 0);
+        let x = shuf16_v3(t, shuf, m, 0);
         let y = _mm_blendv_epi8(_mm_shuffle_epi8(ld128_win(t, r, ri), x), cv128, x);
         st128_v3(t, out_rest, oi, y);
         ri += m.count_ones() as usize;
@@ -478,7 +481,7 @@ fn merge_cv_v3(t: X64V3Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN32_LEN], c:
     let rem = k & 15;
     if rem != 0 {
         let m = tail_bits_u64(bm_rest, bi, rem) as u32;
-        let x = shuf16_v3(t, m, 0);
+        let x = shuf16_v3(t, shuf, m, 0);
         let y = _mm_blendv_epi8(_mm_shuffle_epi8(ld128_win(t, r, ri), x), cv128, x);
         let mut tmp = [0u8; 16];
         _mm_storeu_si128(&mut tmp, y);

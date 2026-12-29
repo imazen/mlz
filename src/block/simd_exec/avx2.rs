@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), outlined register-only
-// 8-op batched AVX2 executor with zero-bounds-check `WIN64K`/`WIN512K`/`WIN1M` windows,
-// zero-panic clamped continuation loop with `WIN32K` literal window, and 3-instruction
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), de-monomorphized
+// non-delta 8-op batched AVX2 executor (`WIN64K`/`WIN512K` + zero-panic clamped continuation
+// loop with `WIN32K` literal window), compact remainder loop, and 3-instruction
 // `PATTERN_TAB` repeat.
 
 use archmage::prelude::*;
@@ -29,7 +29,6 @@ use super::{MAX_LEN, OFF_TAB_NEON, cold_hint, load64};
 const WIN32K: usize = 32768 + 64;
 const WIN64K: usize = 65536 + 64;
 const WIN512K: usize = 524_288 + 64;
-const WIN1M: usize = 1_048_576 + 64;
 
 /// Rows of 32 bytes, indexed by min(offset, 32): byte `i` of row `r` is `0x80` (keep plain
 /// loaded byte) when `i < r` or `r >= 32`, otherwise `i % r` (index first 16 bytes broadcast).
@@ -154,17 +153,11 @@ struct Avx2Cursors {
     err: usize,
 }
 
-/// Outlined zero-bounds-check `b == 0` fixed-window 8-op loop (`WIN64K` / `WIN512K` / `WIN1M`).
+/// Outlined zero-bounds-check `b == 0` fixed-window 8-op loop (`WIN64K` / `WIN512K`).
 #[attune(v3, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_win_avx2<
-    const DELTA: bool,
-    const FLAT: bool,
-    const NO_ESC: bool,
-    const WIN: usize,
-    const DMASK: usize,
->(
+fn run_win_avx2<const WIN: usize, const DMASK: usize>(
     _t: X64V3Token,
     dst: &mut [u8],
     lits: &[u8],
@@ -173,16 +166,18 @@ fn run_win_avx2<
     offc: &[u8],
     raw: &[u8],
     esc: &[u8],
+    flat: bool,
     cur: &mut Avx2Cursors,
 ) {
     if dst.len() < WIN || raw.len() < 8 {
         return;
     }
+    let esc_safe: &[u8] = if esc.is_empty() { &[0] } else { esc };
     let tok_lim = tok.len().saturating_sub(8);
     let ll_lim = ll.len().saturating_sub(8);
     let offc_lim = offc.len().saturating_sub(8);
     let raw_lim = raw.len() - 8;
-    let esc_lim = esc.len().saturating_sub(1);
+    let esc_lim = esc_safe.len() - 1;
     let ones = core::hint::black_box(0x0101010101010101u64);
 
     let mut d = cur.d;
@@ -252,27 +247,11 @@ fn run_win_avx2<
 
         macro_rules! run_op_z {
             ($no_esc_op:expr, $ml_expr:expr, $len_expr:expr, $sym_expr:expr, $load_raw:expr) => {{
-                let mut v = ld32_m!(l_win, lr, 0x7FFF);
-                if DELTA {
-                    let r = if FLAT {
-                        last.max(MAX_LEN).min(dr)
-                    } else {
-                        last.min(dr)
-                    };
-                    let rv = if !FLAT && r < MAX_LEN {
-                        cold_hint();
-                        pattern_m!(d_win, dr - r, DMASK, r)
-                    } else {
-                        ld32_m!(d_win, dr - r, DMASK)
-                    };
-                    v = _mm256_add_epi8(v, rv);
-                }
-                st32_m!(d_win, dr, DMASK, v);
-
+                st32_m!(d_win, dr, DMASK, ld32_m!(l_win, lr, 0x7FFF));
                 let mut len = $len_expr;
                 if !$no_esc_op && len >= 33 {
                     cold_hint();
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     len = 33 + e;
                     st32_m!(d_win, dr + 32, DMASK, ld32_m!(l_win, lr + 32, 0x7FFF));
@@ -307,46 +286,41 @@ fn run_win_avx2<
 
                 let mut ml = $ml_expr;
                 let sr: usize;
-                if FLAT {
-                    let r = if last < ml {
-                        cold_hint();
-                        last.max(ml.min(MAX_LEN)).min(dr)
-                    } else if last > dr {
-                        cold_hint();
-                        dr
-                    } else {
-                        last
-                    };
-                    sr = dr - r;
-                    st32_m!(d_win, dr, DMASK, ld32_m!(d_win, sr, DMASK));
-                } else if last > dr {
+                if last > dr {
                     cold_hint();
                     sr = 0;
                     st32_m!(
                         d_win,
                         dr,
                         DMASK,
-                        if dr < ml {
+                        if !flat && dr < ml {
                             pattern_m!(d_win, 0, DMASK, dr)
                         } else {
                             ld32_m!(d_win, 0, DMASK)
                         }
                     );
                 } else {
-                    sr = dr - last;
+                    let s0 = dr - last;
                     if last < ml {
                         cold_hint();
-                        st32_m!(d_win, dr, DMASK, pattern_m!(d_win, sr, DMASK, last));
+                        if flat {
+                            sr = dr - last.max(ml.min(MAX_LEN)).min(dr);
+                            st32_m!(d_win, dr, DMASK, ld32_m!(d_win, sr, DMASK));
+                        } else {
+                            sr = s0;
+                            st32_m!(d_win, dr, DMASK, pattern_m!(d_win, sr, DMASK, last));
+                        }
                     } else {
+                        sr = s0;
                         st32_m!(d_win, dr, DMASK, ld32_m!(d_win, sr, DMASK));
                     }
                 }
                 if !$no_esc_op && ml >= 33 {
                     cold_hint();
-                    if !FLAT && dr - sr < MAX_LEN {
+                    if !flat && dr - sr < MAX_LEN {
                         cur.err = 1;
                     }
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     ml = 33 + e;
                     st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, sr + 32, DMASK));
@@ -372,6 +346,7 @@ fn run_win_avx2<
             let (lw, sw) = (lwn, swn);
             ti += 8;
             left -= 8;
+
             macro_rules! run8_z {
                 ($no_esc8:expr) => {{
                     macro_rules! step_z {
@@ -395,10 +370,9 @@ fn run_win_avx2<
                     step_z!(7, false);
                 }};
             }
-            if NO_ESC
-                || (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f))
-                    & 0x8080_8080_8080_8080)
-                    == 0
+
+            if (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f)) & 0x8080_8080_8080_8080)
+                == 0
             {
                 run8_z!(true);
             } else {
@@ -429,13 +403,11 @@ fn run_win_avx2<
     cur.left = left;
 }
 
-/// Outlined zero-panic-check clamped 8-op loop for `d > WIN` (e.g. `twain_1m` 512K..1M,
-/// `twain_100k`/`geo_pb` 64K..118K, `stream_8m` >1M). Uses `WIN32K` literal window (`& 0x7FFF`)
-/// and `d1.saturating_sub(last)` so LLVM eliminates every slice bounds check and `last > d` branch!
+/// Outlined zero-panic-check clamped 8-op loop for `d > WIN`.
 #[attune(v3, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
+fn run_clamp_avx2(
     _t: X64V3Token,
     dst: &mut [u8],
     lits: &[u8],
@@ -444,17 +416,19 @@ fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
     offc: &[u8],
     raw: &[u8],
     esc: &[u8],
+    flat: bool,
     cur: &mut Avx2Cursors,
 ) {
     if dst.len() < 96 || raw.len() < 8 {
         return;
     }
+    let esc_safe: &[u8] = if esc.is_empty() { &[0] } else { esc };
     let d_lim = dst.len() - 64;
     let tok_lim = tok.len().saturating_sub(8);
     let ll_lim = ll.len().saturating_sub(8);
     let offc_lim = offc.len().saturating_sub(8);
     let raw_lim = raw.len() - 8;
-    let esc_lim = esc.len().saturating_sub(1);
+    let esc_lim = esc_safe.len() - 1;
     let ones = core::hint::black_box(0x0101010101010101u64);
     let l_lim_w = 0x7FFF - 2368;
 
@@ -528,26 +502,15 @@ fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
 
         macro_rules! run_op_cl {
             ($no_esc_op:expr, $ml_expr:expr, $len_expr:expr, $sym_expr:expr, $load_raw:expr) => {{
-                let mut v = ld32_l!(l_win, lr);
                 let d0 = d.min(d_lim);
-                if DELTA {
-                    let r = if FLAT { last.max(MAX_LEN) } else { last };
-                    let rs = d0.saturating_sub(r);
-                    let eff = d0 - rs;
-                    let rv = if !FLAT && eff < MAX_LEN {
-                        cold_hint();
-                        pattern_d!(rs, eff)
-                    } else {
-                        _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[rs..rs + 32]).unwrap())
-                    };
-                    v = _mm256_add_epi8(v, rv);
-                }
-                _mm256_storeu_si256(<&mut [u8; 32]>::try_from(&mut dst[d0..d0 + 32]).unwrap(), v);
-
+                _mm256_storeu_si256(
+                    <&mut [u8; 32]>::try_from(&mut dst[d0..d0 + 32]).unwrap(),
+                    ld32_l!(l_win, lr),
+                );
                 let mut len = $len_expr;
                 if !$no_esc_op && len >= 33 {
                     cold_hint();
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     len = 33 + e;
                     st32_d!(d + 32, ld32_l!(l_win, lr + 32));
@@ -577,25 +540,27 @@ fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
 
                 let mut ml = $ml_expr;
                 let d1 = d.min(d_lim);
-                let src = if FLAT {
-                    let r = if last < ml {
-                        cold_hint();
-                        last.max(ml.min(MAX_LEN))
-                    } else {
-                        last
-                    };
-                    d1.saturating_sub(r)
-                } else {
-                    d1.saturating_sub(last)
-                };
-                if !FLAT && last < ml {
+                let src: usize;
+                if last < ml {
                     cold_hint();
-                    let mv = pattern_d!(src, last);
-                    _mm256_storeu_si256(
-                        <&mut [u8; 32]>::try_from(&mut dst[d1..d1 + 32]).unwrap(),
-                        mv,
-                    );
+                    if flat {
+                        src = d1.saturating_sub(last.max(ml.min(MAX_LEN)));
+                        let mv =
+                            _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[src..src + 32]).unwrap());
+                        _mm256_storeu_si256(
+                            <&mut [u8; 32]>::try_from(&mut dst[d1..d1 + 32]).unwrap(),
+                            mv,
+                        );
+                    } else {
+                        src = d1.saturating_sub(last);
+                        let mv = pattern_d!(src, last);
+                        _mm256_storeu_si256(
+                            <&mut [u8; 32]>::try_from(&mut dst[d1..d1 + 32]).unwrap(),
+                            mv,
+                        );
+                    }
                 } else {
+                    src = d1.saturating_sub(last);
                     let mv =
                         _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[src..src + 32]).unwrap());
                     _mm256_storeu_si256(
@@ -605,10 +570,10 @@ fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
                 }
                 if !$no_esc_op && ml >= 33 {
                     cold_hint();
-                    if !FLAT && d1 - src < MAX_LEN {
+                    if !flat && d1 - src < MAX_LEN {
                         cur.err = 1;
                     }
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     ml = 33 + e;
                     st32_d!(d + 32, ld32_d!(src + 32));
@@ -629,6 +594,7 @@ fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
             let (lw, sw) = (lwn, swn);
             ti += 8;
             left -= 8;
+
             macro_rules! run8_cl {
                 ($no_esc8:expr) => {{
                     macro_rules! step_cl {
@@ -652,10 +618,9 @@ fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
                     step_cl!(7, false);
                 }};
             }
-            if NO_ESC
-                || (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f))
-                    & 0x8080_8080_8080_8080)
-                    == 0
+
+            if (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f)) & 0x8080_8080_8080_8080)
+                == 0
             {
                 run8_cl!(true);
             } else {
@@ -687,7 +652,7 @@ fn run_clamp_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
 
 #[attune(wrap, import_intrinsics)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn exec_batch_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
+pub(super) fn exec_batch_avx2(
     t: X64V3Token,
     dst: &mut [u8],
     lits: &[u8],
@@ -698,6 +663,7 @@ pub(super) fn exec_batch_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC:
     esc: &[u8],
     n: usize,
     pos0: usize,
+    flat: bool,
     st: &mut [usize; 4],
 ) {
     if n == 0 || dst.len() < 64 || lits.len() < 64 || raw.len() < 8 {
@@ -716,25 +682,17 @@ pub(super) fn exec_batch_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC:
         err: st[3],
     };
 
-    if dst.len() >= WIN1M {
-        run_win_avx2::<DELTA, FLAT, NO_ESC, WIN1M, 0xFFFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-        );
-    } else if dst.len() >= WIN512K {
-        run_win_avx2::<DELTA, FLAT, NO_ESC, WIN512K, 0x7FFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-        );
+    if dst.len() >= WIN512K {
+        run_win_avx2::<WIN512K, 0x7FFFF>(t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur);
     } else if dst.len() >= WIN64K {
-        run_win_avx2::<DELTA, FLAT, NO_ESC, WIN64K, 0xFFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-        );
+        run_win_avx2::<WIN64K, 0xFFFF>(t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur);
     }
 
     if cur.left >= 8 && cur.d >= 33 && dst.len() >= 96 && cur.l_at + WIN32K <= lits.len() {
-        run_clamp_avx2::<DELTA, FLAT, NO_ESC>(t, dst, lits, tok, ll, offc, raw, esc, &mut cur);
+        run_clamp_avx2(t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur);
     }
 
-    // Remainder (<8 ops, <96 B dst, or stored-literal tail without WIN32K slack).
+    // Compact remainder (<8 ops, <96 B dst, or stored-literal tail without WIN32K slack).
     if cur.left > 0 {
         let mut d = cur.d;
         let mut l_at = cur.l_at;
@@ -751,7 +709,6 @@ pub(super) fn exec_batch_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC:
         let ll_lim = ll.len().saturating_sub(8);
         let offc_lim = offc.len().saturating_sub(8);
         let raw_lim = raw.len() - 8;
-        let esc_lim = esc.len().saturating_sub(1);
         let ones = core::hint::black_box(0x0101010101010101u64);
 
         macro_rules! load64_c {
@@ -795,174 +752,72 @@ pub(super) fn exec_batch_avx2<const DELTA: bool, const FLAT: bool, const NO_ESC:
                 _mm_cvtsi128_si64(_mm_shuffle_epi8(v, _mm_cvtsi64_si128(idx as i64))) as u64
             }};
         }
-        macro_rules! run_op_rem {
-            ($ml_expr:expr, $len_expr:expr, $sym_expr:expr, $load_raw:expr, $rw:ident) => {{
-                let mut v = ld32_c!(lits, l_lim, l_at);
-                if DELTA {
-                    let rv = if FLAT {
-                        let r = last.max(MAX_LEN).min(d);
-                        ld32_c!(dst, d_lim, d - r)
-                    } else {
-                        let r = last.min(d);
-                        if r < MAX_LEN {
-                            cold_hint();
-                            pattern_c!(d - r, r)
-                        } else {
-                            ld32_c!(dst, d_lim, d - r)
-                        }
-                    };
-                    v = _mm256_add_epi8(v, rv);
-                }
-                st32_c!(dst, d_lim, d, v);
 
-                let mut len = $len_expr;
-                if !NO_ESC && len >= 33 {
+        while left > 0 {
+            let batch = left.min(8);
+            let mut tw = load64_c!(tok, tok_lim, ti);
+            let mut lw = expand1a!((tw >> 1) & ones, ll, ll_lim, li);
+            let mut sw = expand1a!(!tw & ones, offc, offc_lim, oi);
+            ti += batch;
+            left -= batch;
+            for _ in 0..batch {
+                st32_c!(dst, d_lim, d, ld32_c!(lits, l_lim, l_at));
+                let mut len = (lw as u8) as usize;
+                if len >= 33 {
                     cold_hint();
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc.get(gi).copied().unwrap_or(0));
                     gi += 1;
                     len = 33 + e;
-                    st32_c!(dst, d_lim, d + 32, ld32_c!(lits, l_lim, l_at + 32));
-                    st32_c!(dst, d_lim, d + 64, ld32_c!(lits, l_lim, l_at + 64));
-                    let mut off = 96usize;
+                    let mut off = 32usize;
                     while off < len {
                         st32_c!(dst, d_lim, d + off, ld32_c!(lits, l_lim, l_at + off));
-                        st32_c!(
-                            dst,
-                            d_lim,
-                            d + off + 32,
-                            ld32_c!(lits, l_lim, l_at + off + 32)
-                        );
-                        off += 64;
+                        off += 32;
                     }
                 }
                 d += len;
                 l_at += len;
 
-                let e = OFF_TAB_NEON[$sym_expr];
-                if $load_raw {
-                    $rw = load64(raw, (pos >> 3).min(raw_lim)) >> (pos & 7);
-                }
-                let r_bits = u64::from(($rw as u32) & (e as u32));
+                let e = OFF_TAB_NEON[(sw as u8) as usize];
+                let rw = load64(raw, (pos >> 3).min(raw_lim)) >> (pos & 7);
+                let r_bits = u64::from((rw as u32) & (e as u32));
                 let nb = ((e >> 32) as u8) as usize;
-                $rw >>= nb;
                 pos += nb;
                 let cand = (r_bits + (e >> 40)) as usize;
                 if cand != 0 {
                     last = cand;
                 }
 
-                let mut ml = $ml_expr;
-                let src: usize;
-                if FLAT {
-                    let r = if last < ml {
-                        cold_hint();
-                        last.max(ml.min(MAX_LEN)).min(d)
-                    } else if last > d {
-                        cold_hint();
-                        d
-                    } else {
-                        last
-                    };
-                    src = d - r;
-                    st32_c!(dst, d_lim, d, ld32_c!(dst, d_lim, src));
-                } else if last > d {
-                    cold_hint();
-                    src = 0;
-                    st32_c!(
-                        dst,
-                        d_lim,
-                        d,
-                        if d < ml {
-                            pattern_c!(0, d)
-                        } else {
-                            ld32_c!(dst, d_lim, 0)
-                        }
-                    );
+                let mut ml = ((tw as u8) >> 2) as usize;
+                let r = if flat {
+                    last.max(ml.min(MAX_LEN)).min(d)
                 } else {
-                    src = d - last;
-                    if last < ml {
-                        cold_hint();
-                        st32_c!(dst, d_lim, d, pattern_c!(src, last));
-                    } else {
-                        st32_c!(dst, d_lim, d, ld32_c!(dst, d_lim, src));
-                    }
-                }
-                if !NO_ESC && ml >= 33 {
+                    last.min(d)
+                };
+                let src = d - r;
+                if !flat && r < ml.min(MAX_LEN) {
                     cold_hint();
-                    if !FLAT && d - src < MAX_LEN {
+                    st32_c!(dst, d_lim, d, pattern_c!(src, r));
+                } else {
+                    st32_c!(dst, d_lim, d, ld32_c!(dst, d_lim, src));
+                }
+                if ml >= 33 {
+                    cold_hint();
+                    if !flat && r < MAX_LEN {
                         cur.err = 1;
                     }
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc.get(gi).copied().unwrap_or(0));
                     gi += 1;
                     ml = 33 + e;
-                    st32_c!(dst, d_lim, d + 32, ld32_c!(dst, d_lim, src + 32));
-                    st32_c!(dst, d_lim, d + 64, ld32_c!(dst, d_lim, src + 64));
-                    let mut off = 96usize;
+                    let mut off = 32usize;
                     while off < ml {
                         st32_c!(dst, d_lim, d + off, ld32_c!(dst, d_lim, src + off));
-                        st32_c!(
-                            dst,
-                            d_lim,
-                            d + off + 32,
-                            ld32_c!(dst, d_lim, src + off + 32)
-                        );
-                        off += 64;
+                        off += 32;
                     }
                 }
                 d += ml;
-            }};
-        }
-
-        let mut rw = 0u64;
-        let mut t_next = load64_c!(tok, tok_lim, ti);
-        let mut lwn = expand1a!((t_next >> 1) & ones, ll, ll_lim, li);
-        let mut swn = expand1a!(!t_next & ones, offc, offc_lim, oi);
-
-        while left >= 8 {
-            let tw = t_next;
-            let (lw, sw) = (lwn, swn);
-            ti += 8;
-            left -= 8;
-            if left != 0 {
-                t_next = load64_c!(tok, tok_lim, ti);
-                lwn = expand1a!((t_next >> 1) & ones, ll, ll_lim, li);
-                swn = expand1a!(!t_next & ones, offc, offc_lim, oi);
-            }
-            macro_rules! step_r {
-                ($k:literal, $ld:literal) => {
-                    run_op_rem!(
-                        (((tw >> (8 * $k)) as u8) >> 2) as usize,
-                        ((lw >> (8 * $k)) as u8) as usize,
-                        ((sw >> (8 * $k)) as u8) as usize,
-                        $ld,
-                        rw
-                    );
-                };
-            }
-            step_r!(0, true);
-            step_r!(1, false);
-            step_r!(2, true);
-            step_r!(3, false);
-            step_r!(4, true);
-            step_r!(5, false);
-            step_r!(6, true);
-            step_r!(7, false);
-        }
-
-        if left != 0 {
-            let (mut tw, mut lw, mut sw) = (t_next, lwn, swn);
-            while left != 0 {
-                run_op_rem!(
-                    ((tw as u8) >> 2) as usize,
-                    (lw as u8) as usize,
-                    (sw as u8) as usize,
-                    true,
-                    rw
-                );
                 tw >>= 8;
                 lw >>= 8;
                 sw >>= 8;
-                left -= 1;
             }
         }
         cur.d = d;

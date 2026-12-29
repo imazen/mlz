@@ -14,8 +14,8 @@
 // limitations under the License.
 //
 // Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), granular feature gates,
-// archmage SIMD dispatch, outlined zero-spill `WIN64K`/`WIN512K` sliding-window + zero-panic
-// clamped fallback copy kernels with `any_pat` and `wide_long_l` specialization, fallible
+// archmage SIMD dispatch, de-monomorphized non-delta `exec_v4x<WIDE>` with outlined zero-spill
+// `WIN64K`/`WIN512K` sliding-window + zero-panic clamped fallback copy kernels, fallible
 // allocations, and DoS hardening.
 
 use archmage::prelude::*;
@@ -25,10 +25,6 @@ use super::{MAX_LEN, cold_hint};
 // ============================================================================
 // Pure-safe AVX-512 (X64V4xToken) Batched 64-op Executor + Stream Stats
 // ============================================================================
-
-pub(super) const ESC_BRANCH: u8 = 0;
-pub(super) const ESC_NONE: u8 = 1;
-pub(super) const ESC_WIDE: u8 = 2;
 
 const BATCH: usize = 64;
 const WIN4K: usize = 4096 + 64;
@@ -170,10 +166,7 @@ pub(super) fn off_stats_v4x(_t: X64V4xToken, b: &[u8]) -> (usize, usize, bool) {
 // Outlined Zero-Spill Windowed Copy Kernels (`WIN64K` & `WIN512K`)
 // ============================================================================
 
-/// Non-escaped, non-DELTA, no-pattern 32-byte windowed copy kernel (`ll <= 32, ml <= 32`).
-///
-/// 2x unrolled and inlined so `exec_v4x` keeps all 15 ZMM constants live across batches
-/// without `vzeroupper` or stack spills (~17.5 instructions/op, zero inner branches).
+/// Non-escaped, no-pattern 32-byte windowed copy kernel (`ll <= 32, ml <= 32`).
 #[attune(v4x, import_intrinsics)]
 #[inline]
 fn copy_win_fast_v4x<const WIN: usize, const DMASK: usize>(
@@ -273,8 +266,8 @@ fn copy_win_fast_chk_v4x<const WIN: usize, const DMASK: usize>(
     (dr, lr)
 }
 
-/// Wide-escape (`ESC_WIDE`), non-DELTA, no-pattern, `llw <= 64`, `mlw <= 64` 64-byte ZMM
-/// windowed copy kernel. 2x unrolled, zero inner branches, zero bounds checks!
+/// Wide-escape (`WIDE = true`), no-pattern, `llw <= 64`, `mlw <= 64` 64-byte ZMM
+/// windowed copy kernel. 2x unrolled, zero inner branches, zero bounds checks.
 #[attune(v4x, import_intrinsics)]
 #[inline]
 fn copy_win_wide_fast_v4x<const WIN: usize, const DMASK: usize, const CHECK: bool>(
@@ -328,11 +321,8 @@ fn copy_win_wide_fast_v4x<const WIN: usize, const DMASK: usize, const CHECK: boo
     (dr, lr)
 }
 
-/// Wide-escape (`ESC_WIDE`), non-DELTA, no-pattern, `llw <= 64`, arbitrary `mlw` 64-byte ZMM
-/// windowed copy kernel (hot path for `geo.protodata` and long-match blocks!).
-///
-/// Straight-line `ml > 64` tail (max MinLZ match length is `33 + 255 = 288 <= 4*64 + 32`) avoids
-/// loop/spill overhead; `CHECK` handles `b == 0 && max_off > d_start` inside `WIN64K`/`WIN512K`.
+/// Wide-escape (`WIDE = true`), no-pattern, `llw <= 64`, arbitrary `mlw` 64-byte ZMM
+/// windowed copy kernel (hot path for `geo.protodata` and long-match blocks).
 #[attune(v4x, import_intrinsics)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -442,51 +432,24 @@ fn copy_win_wide_nopat_v4x<const WIN: usize, const DMASK: usize, const CHECK: bo
     (dr, lr)
 }
 
-/// Non-escaped windowed copy kernel with pattern-repeat and/or DELTA support.
+/// Non-escaped windowed copy kernel with pattern-repeat support (`flat == false`).
 #[attune(v4x, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn copy_win_noesc_v4x<
-    const DELTA: bool,
-    const FLAT: bool,
-    const WIN: usize,
-    const DMASK: usize,
-    const CHECK: bool,
->(
+fn copy_win_noesc_v4x<const WIN: usize, const DMASK: usize>(
     _t: X64V4xToken,
     d_win: &mut [u8; WIN],
     l_win: &[u8; WIN4K],
     x: &Batch512,
     m: usize,
     mut dr: usize,
-    mut last: usize,
-) -> (usize, usize, usize) {
+    check: bool,
+) -> (usize, usize) {
     let mut lr = 0usize;
     let lim = m.min(BATCH);
     for j in 0..lim {
         let li = lr & 0xFFF;
-        let mut lv = _mm256_loadu_si256(<&[u8; 32]>::try_from(&l_win[li..li + 32]).unwrap());
-        if DELTA {
-            let mut off_d = last;
-            if FLAT {
-                off_d = off_d.max(MAX_LEN);
-            }
-            if CHECK {
-                off_d = off_d.min(dr);
-            }
-            let rs = (dr - off_d) & DMASK;
-            let rv = if !FLAT && off_d < MAX_LEN {
-                cold_hint();
-                let row = _mm256_loadu_si256(&PERM_TAB_X86[off_d & 63]);
-                _mm256_permutexvar_epi8(
-                    row,
-                    _mm256_loadu_si256(<&[u8; 32]>::try_from(&d_win[rs..rs + 32]).unwrap()),
-                )
-            } else {
-                _mm256_loadu_si256(<&[u8; 32]>::try_from(&d_win[rs..rs + 32]).unwrap())
-            };
-            lv = _mm256_add_epi8(lv, rv);
-        }
+        let lv = _mm256_loadu_si256(<&[u8; 32]>::try_from(&l_win[li..li + 32]).unwrap());
         let di0 = dr & DMASK;
         _mm256_storeu_si256(
             <&mut [u8; 32]>::try_from(&mut d_win[di0..di0 + 32]).unwrap(),
@@ -497,19 +460,12 @@ fn copy_win_noesc_v4x<
         let mut o = x.offx[j] as usize;
         dr += llv;
         lr += llv;
-        if DELTA {
-            last = o;
-            if FLAT && o < ml {
-                cold_hint();
-                o = ml;
-            }
-        }
-        if CHECK && o > dr {
+        if check && o > dr {
             cold_hint();
             o = dr;
         }
         let si = (dr - o) & DMASK;
-        let mv = if !FLAT && o < ml {
+        let mv = if o < ml {
             cold_hint();
             let row = _mm256_loadu_si256(&PERM_TAB_X86[o & 63]);
             _mm256_permutexvar_epi8(
@@ -526,20 +482,14 @@ fn copy_win_noesc_v4x<
         );
         dr += ml;
     }
-    (dr, lr, last)
+    (dr, lr)
 }
 
-/// Rare-escape (`ESC_BRANCH`) windowed copy kernel.
+/// Rare-escape (`WIDE = false`) windowed copy kernel.
 #[attune(v4x, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn copy_win_branch_v4x<
-    const DELTA: bool,
-    const FLAT: bool,
-    const WIN: usize,
-    const DMASK: usize,
-    const CHECK: bool,
->(
+fn copy_win_branch_v4x<const WIN: usize, const DMASK: usize>(
     _t: X64V4xToken,
     d_win: &mut [u8; WIN],
     l_win: &[u8; WIN32K],
@@ -547,12 +497,12 @@ fn copy_win_branch_v4x<
     esc: &[u8],
     m: usize,
     mut dr: usize,
-    mut last: usize,
     mut gi: usize,
+    flat: bool,
+    check: bool,
     err_flag: &mut usize,
-) -> (usize, usize, usize, usize) {
+) -> (usize, usize, usize) {
     let mut lr = 0usize;
-    let esc_lim = esc.len().saturating_sub(1);
     let lim = m.min(BATCH);
     macro_rules! ld32_m {
         ($w:expr, $i:expr, $mk:expr) => {{
@@ -573,65 +523,27 @@ fn copy_win_branch_v4x<
     for j in 0..lim {
         let mut llv = usize::from(x.ll[j]);
         let mut ml = usize::from(x.ml[j]);
-        let mut lv = ld32_m!(l_win, lr, 0x7FFF);
-        if DELTA {
-            let mut off_d = last;
-            if FLAT {
-                off_d = off_d.max(MAX_LEN);
-            }
-            if CHECK {
-                off_d = off_d.min(dr);
-            }
-            let rs = dr - off_d;
-            let rv = if !FLAT && off_d < MAX_LEN {
-                cold_hint();
-                let row = _mm256_loadu_si256(&PERM_TAB_X86[off_d & 63]);
-                _mm256_permutexvar_epi8(row, ld32_m!(d_win, rs, DMASK))
-            } else {
-                ld32_m!(d_win, rs, DMASK)
-            };
-            lv = _mm256_add_epi8(lv, rv);
-        }
-        st32_m!(d_win, dr, DMASK, lv);
+        st32_m!(d_win, dr, DMASK, ld32_m!(l_win, lr, 0x7FFF));
         let mut o = x.offx[j] as usize;
         if llv == MAX_LEN + 1 {
             cold_hint();
-            let e = usize::from(esc[gi.min(esc_lim)]);
+            let e = usize::from(esc.get(gi).copied().unwrap_or(0));
             gi += 1;
             llv = e + MAX_LEN + 1;
-            st32_m!(d_win, dr + 32, DMASK, ld32_m!(l_win, lr + 32, 0x7FFF));
-            st32_m!(d_win, dr + 64, DMASK, ld32_m!(l_win, lr + 64, 0x7FFF));
-            let mut off = 96usize;
+            let mut off = 32usize;
             while off < llv {
                 st32_m!(d_win, dr + off, DMASK, ld32_m!(l_win, lr + off, 0x7FFF));
-                st32_m!(
-                    d_win,
-                    dr + off + 32,
-                    DMASK,
-                    ld32_m!(l_win, lr + off + 32, 0x7FFF)
-                );
-                off += 64;
+                off += 32;
             }
         }
         dr += llv;
         lr += llv;
-        if DELTA {
-            last = o;
-        }
-        if FLAT && DELTA && o < ml {
-            cold_hint();
-            o = if ml == MAX_LEN + 1 {
-                o.max(MAX_LEN)
-            } else {
-                ml
-            };
-        }
-        if CHECK && o > dr {
+        if check && o > dr {
             cold_hint();
             o = dr;
         }
         let src = dr - o;
-        let v = if !FLAT && o < ml {
+        let v = if !flat && o < ml {
             cold_hint();
             let row = _mm256_loadu_si256(&PERM_TAB_X86[o & 63]);
             _mm256_permutexvar_epi8(row, ld32_m!(d_win, src, DMASK))
@@ -641,51 +553,38 @@ fn copy_win_branch_v4x<
         st32_m!(d_win, dr, DMASK, v);
         if ml == MAX_LEN + 1 {
             cold_hint();
-            if !FLAT && dr - src < MAX_LEN {
+            if !flat && dr - src < MAX_LEN {
                 *err_flag = 1;
             }
-            let e = usize::from(esc[gi.min(esc_lim)]);
+            let e = usize::from(esc.get(gi).copied().unwrap_or(0));
             gi += 1;
             ml = e + MAX_LEN + 1;
-            st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, src + 32, DMASK));
-            st32_m!(d_win, dr + 64, DMASK, ld32_m!(d_win, src + 64, DMASK));
-            let mut off = 96usize;
+            let mut off = 32usize;
             while off < ml {
                 st32_m!(d_win, dr + off, DMASK, ld32_m!(d_win, src + off, DMASK));
-                st32_m!(
-                    d_win,
-                    dr + off + 32,
-                    DMASK,
-                    ld32_m!(d_win, src + off + 32, DMASK)
-                );
-                off += 64;
+                off += 32;
             }
         }
         dr += ml;
     }
-    (dr, lr, last, gi)
+    (dr, lr, gi)
 }
 
-/// General wide-escape (`ESC_WIDE`) windowed copy kernel.
+/// General wide-escape (`WIDE = true`) windowed copy kernel.
 #[attune(v4x, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn copy_win_wide_v4x<
-    const DELTA: bool,
-    const FLAT: bool,
-    const WIN: usize,
-    const DMASK: usize,
-    const CHECK: bool,
->(
+fn copy_win_wide_v4x<const WIN: usize, const DMASK: usize>(
     _t: X64V4xToken,
     d_win: &mut [u8; WIN],
     l_win: &[u8; WIN32K],
     x: &Batch512,
     m: usize,
     mut dr: usize,
-    mut last: usize,
+    flat: bool,
+    check: bool,
     err_flag: &mut usize,
-) -> (usize, usize, usize) {
+) -> (usize, usize) {
     let mut lr = 0usize;
     let lim = m.min(BATCH);
     macro_rules! ld32_m {
@@ -721,26 +620,7 @@ fn copy_win_wide_v4x<
         }};
     }
     for j in 0..lim {
-        let mut lv = ld64_m!(l_win, lr, 0x7FFF);
-        if DELTA {
-            let mut off_d = last;
-            if FLAT {
-                off_d = off_d.max(MAX_LEN);
-            }
-            if CHECK {
-                off_d = off_d.min(dr);
-            }
-            let rs = dr - off_d;
-            let rv = if !FLAT && off_d < MAX_LEN {
-                cold_hint();
-                let row = _mm256_loadu_si256(&PERM_TAB_X86[off_d & 63]);
-                _mm256_permutexvar_epi8(row, ld32_m!(d_win, rs, DMASK))
-            } else {
-                ld32_m!(d_win, rs, DMASK)
-            };
-            lv = _mm512_add_epi8(lv, _mm512_zextsi256_si512(rv));
-        }
-        st64_m!(d_win, dr, DMASK, lv);
+        st64_m!(d_win, dr, DMASK, ld64_m!(l_win, lr, 0x7FFF));
         let llv = usize::from(x.llw[j]);
         let mut o = x.offx[j] as usize;
         if llv > 64 {
@@ -753,21 +633,7 @@ fn copy_win_wide_v4x<
         }
         dr += llv;
         lr += llv;
-        if DELTA {
-            last = o;
-        }
-        if FLAT && DELTA {
-            let tc = usize::from(x.ml[j]);
-            if o < tc {
-                cold_hint();
-                o = if tc == MAX_LEN + 1 {
-                    o.max(MAX_LEN)
-                } else {
-                    tc
-                };
-            }
-        }
-        if CHECK && o > dr {
+        if check && o > dr {
             cold_hint();
             o = dr;
         }
@@ -775,7 +641,7 @@ fn copy_win_wide_v4x<
         let ml = usize::from(x.mlw[j]);
         if o < ml {
             cold_hint();
-            if !FLAT && ml <= MAX_LEN {
+            if !flat && ml <= MAX_LEN {
                 let row = _mm256_loadu_si256(&PERM_TAB_X86[o & 63]);
                 st32_m!(
                     d_win,
@@ -784,7 +650,7 @@ fn copy_win_wide_v4x<
                     _mm256_permutexvar_epi8(row, ld32_m!(d_win, src, DMASK))
                 );
             } else {
-                if !FLAT && o < MAX_LEN {
+                if !flat && o < MAX_LEN {
                     *err_flag = 1;
                 }
                 let mut off = 0usize;
@@ -806,7 +672,7 @@ fn copy_win_wide_v4x<
         }
         dr += ml;
     }
-    (dr, lr, last)
+    (dr, lr)
 }
 
 // ============================================================================
@@ -868,7 +734,7 @@ fn copy_clamp_fast_v4x(
 }
 
 /// Zero-panic-check clamped wide-escape no-pattern kernel (`llw <= 64`, `any_pat == 0`,
-/// `max_off <= d`) — handles `geo_pb` `64K..118K` with zero bounds checks and zero `o < ml`!
+/// `max_off <= d`) — handles `geo_pb` `64K..118K` with zero bounds checks and zero `o < ml`.
 #[attune(v4x, import_intrinsics)]
 #[inline(never)]
 fn copy_clamp_wide_nopat_v4x(
@@ -948,7 +814,7 @@ fn copy_clamp_wide_nopat_v4x(
 #[attune(v4x, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
+fn copy_fallback_v4x(
     _t: X64V4xToken,
     dst: &mut [u8],
     lits: &[u8],
@@ -957,17 +823,17 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
     m: usize,
     mut d: usize,
     mut l_at: usize,
-    mut last: usize,
     mut gi: usize,
+    flat: bool,
+    wide: bool,
+    has_esc: bool,
     err_flag: &mut usize,
-) -> (usize, usize, usize, usize) {
+) -> (usize, usize, usize) {
     if dst.len() < 64 || lits.len() < 64 {
-        return (d, l_at, last, gi);
+        return (d, l_at, gi);
     }
     let d_lim = dst.len() - 64;
     let l_lim = lits.len() - 64;
-    let esc_lim = esc.len().saturating_sub(1);
-    let wide = ESC == ESC_WIDE;
     let lim = m.min(BATCH);
 
     macro_rules! ld32_c {
@@ -1006,45 +872,13 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
     for j in 0..lim {
         let d0 = d.min(d_lim);
         if wide {
-            let mut lv = ld64_c!(lits, l_lim, l_at);
-            if DELTA {
-                let off_d = if FLAT { last.max(MAX_LEN) } else { last };
-                let rs = d0.saturating_sub(off_d);
-                let eff = d0 - rs;
-                let rv = if !FLAT && eff < MAX_LEN {
-                    cold_hint();
-                    let row = _mm256_loadu_si256(&PERM_TAB_X86[eff & 63]);
-                    _mm256_permutexvar_epi8(
-                        row,
-                        _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[rs..rs + 32]).unwrap()),
-                    )
-                } else {
-                    _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[rs..rs + 32]).unwrap())
-                };
-                lv = _mm512_add_epi8(lv, _mm512_zextsi256_si512(rv));
-            }
+            let lv = ld64_c!(lits, l_lim, l_at);
             _mm512_storeu_si512(
                 <&mut [u8; 64]>::try_from(&mut dst[d0..d0 + 64]).unwrap(),
                 lv,
             );
         } else {
-            let mut lv = ld32_c!(lits, l_lim, l_at);
-            if DELTA {
-                let off_d = if FLAT { last.max(MAX_LEN) } else { last };
-                let rs = d0.saturating_sub(off_d);
-                let eff = d0 - rs;
-                let rv = if !FLAT && eff < MAX_LEN {
-                    cold_hint();
-                    let row = _mm256_loadu_si256(&PERM_TAB_X86[eff & 63]);
-                    _mm256_permutexvar_epi8(
-                        row,
-                        _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[rs..rs + 32]).unwrap()),
-                    )
-                } else {
-                    _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[rs..rs + 32]).unwrap())
-                };
-                lv = _mm256_add_epi8(lv, rv);
-            }
+            let lv = ld32_c!(lits, l_lim, l_at);
             _mm256_storeu_si256(
                 <&mut [u8; 32]>::try_from(&mut dst[d0..d0 + 32]).unwrap(),
                 lv,
@@ -1055,7 +889,7 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
         } else {
             usize::from(x.ll[j])
         };
-        let mut o = x.offx[j] as usize;
+        let o = x.offx[j] as usize;
         if wide {
             if llv > 64 {
                 cold_hint();
@@ -1065,54 +899,24 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                     off += 64;
                 }
             }
-        } else if ESC == ESC_BRANCH && llv == MAX_LEN + 1 {
+        } else if has_esc && llv == MAX_LEN + 1 {
             cold_hint();
-            let e = usize::from(esc[gi.min(esc_lim)]);
+            let e = usize::from(esc.get(gi).copied().unwrap_or(0));
             gi += 1;
             llv = e + MAX_LEN + 1;
-            st32_c!(dst, d_lim, d + 32, ld32_c!(lits, l_lim, l_at + 32));
-            st32_c!(dst, d_lim, d + 64, ld32_c!(lits, l_lim, l_at + 64));
-            let mut off = 96usize;
+            let mut off = 32usize;
             while off < llv {
                 st32_c!(dst, d_lim, d + off, ld32_c!(lits, l_lim, l_at + off));
-                st32_c!(
-                    dst,
-                    d_lim,
-                    d + off + 32,
-                    ld32_c!(lits, l_lim, l_at + off + 32)
-                );
-                off += 64;
+                off += 32;
             }
         }
         d += llv;
         l_at += llv;
-        if DELTA {
-            last = o;
-        }
+
         let mut ml = if wide {
-            if FLAT && DELTA {
-                let tc = usize::from(x.ml[j]);
-                if o < tc {
-                    cold_hint();
-                    o = if tc == MAX_LEN + 1 {
-                        o.max(MAX_LEN)
-                    } else {
-                        tc
-                    };
-                }
-            }
             usize::from(x.mlw[j])
         } else {
-            let tc = usize::from(x.ml[j]);
-            if FLAT && DELTA && o < tc {
-                cold_hint();
-                o = if tc == MAX_LEN + 1 {
-                    o.max(MAX_LEN)
-                } else {
-                    tc
-                };
-            }
-            tc
+            usize::from(x.ml[j])
         };
         let d1 = d.min(d_lim);
         let src = d1.saturating_sub(o);
@@ -1120,7 +924,7 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
         if wide {
             if o_eff < ml {
                 cold_hint();
-                if !FLAT && ml <= MAX_LEN {
+                if !flat && ml <= MAX_LEN {
                     let row = _mm256_loadu_si256(&PERM_TAB_X86[o_eff & 63]);
                     let p = _mm256_permutexvar_epi8(
                         row,
@@ -1131,7 +935,7 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                         p,
                     );
                 } else {
-                    if !FLAT && o_eff < MAX_LEN {
+                    if !flat && o_eff < MAX_LEN {
                         *err_flag = 1;
                     }
                     let mut off = 0usize;
@@ -1153,7 +957,7 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 }
             }
         } else {
-            let v = if !FLAT && o_eff < ml {
+            let v = if !flat && o_eff < ml {
                 cold_hint();
                 let row = _mm256_loadu_si256(&PERM_TAB_X86[o_eff & 63]);
                 _mm256_permutexvar_epi8(
@@ -1164,37 +968,29 @@ fn copy_fallback_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 _mm256_loadu_si256(<&[u8; 32]>::try_from(&dst[src..src + 32]).unwrap())
             };
             _mm256_storeu_si256(<&mut [u8; 32]>::try_from(&mut dst[d1..d1 + 32]).unwrap(), v);
-            if ESC == ESC_BRANCH && ml == MAX_LEN + 1 {
+            if has_esc && ml == MAX_LEN + 1 {
                 cold_hint();
-                if !FLAT && o_eff < MAX_LEN {
+                if !flat && o_eff < MAX_LEN {
                     *err_flag = 1;
                 }
-                let e = usize::from(esc[gi.min(esc_lim)]);
+                let e = usize::from(esc.get(gi).copied().unwrap_or(0));
                 gi += 1;
                 ml = e + MAX_LEN + 1;
-                st32_c!(dst, d_lim, d + 32, ld32_c!(dst, d_lim, src + 32));
-                st32_c!(dst, d_lim, d + 64, ld32_c!(dst, d_lim, src + 64));
-                let mut off = 96usize;
+                let mut off = 32usize;
                 while off < ml {
                     st32_c!(dst, d_lim, d + off, ld32_c!(dst, d_lim, src + off));
-                    st32_c!(
-                        dst,
-                        d_lim,
-                        d + off + 32,
-                        ld32_c!(dst, d_lim, src + off + 32)
-                    );
-                    off += 64;
+                    off += 32;
                 }
             }
         }
         d += ml;
     }
-    (d, l_at, last, gi)
+    (d, l_at, gi)
 }
 
 #[attune(wrap, import_intrinsics)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
+pub(super) fn exec_v4x<const WIDE: bool>(
     t: X64V4xToken,
     dst: &mut [u8],
     lits: &[u8],
@@ -1205,6 +1001,7 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
     esc: &[u8],
     n: usize,
     pos: usize,
+    flat: bool,
     st: &mut [usize; 4],
 ) {
     if n == 0 || dst.len() < 64 || lits.len() < 64 {
@@ -1218,7 +1015,7 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
 
     let mut d = st[0];
     let mut l_at = st[1];
-    let mut last = st[2];
+    let last = st[2];
     let mut ti = 0usize;
     let mut li = 0usize;
     let mut oi = 0usize;
@@ -1253,8 +1050,6 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
         0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
     ));
     let mut carry = _mm512_set1_epi32(last as i32);
-    let raise = FLAT && !DELTA;
-    let wide = ESC == ESC_WIDE;
 
     let mut x = Batch512 {
         ll: [0; BATCH],
@@ -1286,17 +1081,11 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
 
         let ml_vec = _mm512_and_si512(_mm512_srli_epi16::<2>(tokv), c3f);
 
-        let (k_esc_l, k_esc_m) = if ESC == ESC_NONE {
-            (0u64, 0u64)
-        } else {
-            (
-                _mm512_cmpeq_epi8_mask(l_vec, c33_8),
-                _mm512_cmpge_epu8_mask(tokv, c132_8),
-            )
-        };
+        let k_esc_l = _mm512_cmpeq_epi8_mask(l_vec, c33_8);
+        let k_esc_m = _mm512_cmpge_epu8_mask(tokv, c132_8);
         let batch_no_esc = (k_esc_l | k_esc_m) == 0;
 
-        let (batch_out_est, wide_long_l, wide_long_m) = if wide && !batch_no_esc {
+        let (batch_out_est, wide_long_l, wide_long_m) = if WIDE && !batch_no_esc {
             macro_rules! resolve_half {
                 ($h:literal, $ly:expr, $ty:expr) => {{
                     let k = _pdep_u64(k_esc_l >> (32 * $h), 0x5555555555555555)
@@ -1336,7 +1125,7 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
             let est = _mm512_reduce_add_epi32(_mm512_add_epi32(s0, s1)) as usize + 64;
             let long_l = _mm512_cmpgt_epu16_mask(_mm512_max_epu16(w_ll0, w_ll1), c64_16) != 0;
             let long_m = _mm512_cmpgt_epu16_mask(_mm512_max_epu16(w_ml0, w_ml1), c64_16) != 0;
-            if !long_l && !DELTA {
+            if !long_l {
                 _mm256_storeu_si256(
                     <&mut [u8; 32]>::try_from(&mut x.ll[0..32]).unwrap(),
                     _mm512_cvtepi16_epi8(w_ll0),
@@ -1355,8 +1144,6 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                         _mm512_cvtepi16_epi8(w_ml1),
                     );
                 }
-            } else if FLAT && DELTA {
-                _mm512_storeu_si512(&mut x.ml, ml_vec);
             }
             (est, long_l, long_m)
         } else {
@@ -1388,7 +1175,7 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
         s_pos += _mm_cvtsi128_si64(_mm512_castsi512_si128(_mm512_alignr_epi64::<7>(q, q))) as usize;
 
         let mut any_pat = 0u16;
-        let check_wide_pat = wide && !batch_no_esc && !wide_long_l && !DELTA;
+        let check_wide_pat = WIDE && !batch_no_esc && !wide_long_l;
         macro_rules! group {
             ($h:literal) => {{
                 let kg = (k_new >> (16 * $h)) as u16;
@@ -1414,7 +1201,7 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 w = _mm512_add_epi32(_mm512_sllv_epi32(base, nb), w);
                 let from = _mm512_permutex2var_epi32(w, from, carry);
                 omax = _mm512_max_epu32(from, omax);
-                let o = if raise {
+                let o = if flat {
                     let ml = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<$h>(ml_vec));
                     let ml = _mm512_min_epu32(c32, ml);
                     _mm512_max_epu32(from, ml)
@@ -1426,7 +1213,7 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                         <&[u16; 16]>::try_from(&x.mlw[16 * $h..16 * $h + 16]).unwrap(),
                     ));
                     any_pat |= _mm512_cmplt_epu32_mask(o, mlw_g);
-                } else if batch_no_esc && !FLAT && !DELTA {
+                } else if batch_no_esc && !flat {
                     let ml_g = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<$h>(ml_vec));
                     any_pat |= _mm512_cmplt_epu32_mask(o, ml_g);
                 }
@@ -1459,76 +1246,114 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                     (&mut dst[$base..$base + $win_len]).try_into().unwrap();
                 if batch_no_esc {
                     let l_win: &[u8; WIN4K] = lits[l_at..l_at + WIN4K].try_into().unwrap();
-                    if !DELTA && (FLAT || (any_pat == 0 && (!$chk || d >= MAX_LEN))) {
+                    if flat || (any_pat == 0 && (!$chk || d >= MAX_LEN)) {
                         let (dr, lr) = if $chk {
                             copy_win_fast_chk_v4x::<$win_len, $d_mask>(
-                                t, d_win, l_win, &x, m, d - $base,
+                                t,
+                                d_win,
+                                l_win,
+                                &x,
+                                m,
+                                d - $base,
                             )
                         } else {
                             copy_win_fast_v4x::<$win_len, $d_mask>(
-                                t, d_win, l_win, &x, m, d - $base,
+                                t,
+                                d_win,
+                                l_win,
+                                &x,
+                                m,
+                                d - $base,
                             )
                         };
                         d = $base + dr;
                         l_at += lr;
                     } else {
-                        let (dr, lr, nl) =
-                            copy_win_noesc_v4x::<DELTA, FLAT, $win_len, $d_mask, $chk>(
-                                t, d_win, l_win, &x, m, d - $base, last,
-                            );
+                        let (dr, lr) = copy_win_noesc_v4x::<$win_len, $d_mask>(
+                            t,
+                            d_win,
+                            l_win,
+                            &x,
+                            m,
+                            d - $base,
+                            $chk,
+                        );
                         d = $base + dr;
                         l_at += lr;
-                        last = nl;
                     }
-                } else if wide {
-                    if !wide_long_l && !DELTA && any_pat == 0 && l_at + WIN4K <= lits.len() {
+                } else if WIDE {
+                    if !wide_long_l && any_pat == 0 && l_at + WIN4K <= lits.len() {
                         let l_win: &[u8; WIN4K] = lits[l_at..l_at + WIN4K].try_into().unwrap();
                         if !wide_long_m && (!$chk || d >= 64) {
                             let (dr, lr) = copy_win_wide_fast_v4x::<$win_len, $d_mask, $chk>(
-                                t, d_win, l_win, &x, m, d - $base,
+                                t,
+                                d_win,
+                                l_win,
+                                &x,
+                                m,
+                                d - $base,
                             );
                             d = $base + dr;
                             l_at += lr;
                         } else {
                             let (dr, lr) = copy_win_wide_nopat_v4x::<$win_len, $d_mask, $chk>(
-                                t, d_win, l_win, &x, m, d - $base, &mut st[3],
+                                t,
+                                d_win,
+                                l_win,
+                                &x,
+                                m,
+                                d - $base,
+                                &mut st[3],
                             );
                             d = $base + dr;
                             l_at += lr;
                         }
                     } else if l_at + WIN32K <= lits.len() {
                         let l_win: &[u8; WIN32K] = lits[l_at..l_at + WIN32K].try_into().unwrap();
-                        let (dr, lr, nl) =
-                            copy_win_wide_v4x::<DELTA, FLAT, $win_len, $d_mask, $chk>(
-                                t, d_win, l_win, &x, m, d - $base, last, &mut st[3],
-                            );
+                        let (dr, lr) = copy_win_wide_v4x::<$win_len, $d_mask>(
+                            t,
+                            d_win,
+                            l_win,
+                            &x,
+                            m,
+                            d - $base,
+                            flat,
+                            $chk,
+                            &mut st[3],
+                        );
                         d = $base + dr;
                         l_at += lr;
-                        last = nl;
                     } else {
-                        let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC>(
-                            t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
+                        let (nd, nl_at, ngi) = copy_fallback_v4x(
+                            t, dst, lits, &x, esc, m, d, l_at, gi, flat, true, true, &mut st[3],
                         );
                         d = nd;
                         l_at = nl_at;
-                        last = nlast;
                         gi = ngi;
                     }
                 } else {
                     let l_win: &[u8; WIN32K] = lits[l_at..l_at + WIN32K].try_into().unwrap();
-                    let (dr, lr, nl, ng) =
-                        copy_win_branch_v4x::<DELTA, FLAT, $win_len, $d_mask, $chk>(
-                            t, d_win, l_win, &x, esc, m, d - $base, last, gi, &mut st[3],
-                        );
+                    let (dr, lr, ng) = copy_win_branch_v4x::<$win_len, $d_mask>(
+                        t,
+                        d_win,
+                        l_win,
+                        &x,
+                        esc,
+                        m,
+                        d - $base,
+                        gi,
+                        flat,
+                        $chk,
+                        &mut st[3],
+                    );
                     d = $base + dr;
                     l_at += lr;
-                    last = nl;
                     gi = ng;
                 }
             }};
         }
 
-        let need_lwin = if batch_no_esc || (wide && !wide_long_l && !DELTA && any_pat == 0) {
+        let need_lwin = if batch_no_esc || (WIDE && !wide_long_l && any_pat == 0) {
             WIN4K
         } else {
             WIN32K
@@ -1542,57 +1367,54 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 dispatch_win!(WIN64K, 0xFFFF, 0, true);
             } else if b512 == 0 && dst.len() >= WIN512K && d + batch_out_est <= 524_287 {
                 dispatch_win!(WIN512K, 0x7FFFF, 0, true);
-            } else if batch_no_esc
-                && !DELTA
-                && (FLAT || (any_pat == 0 && d >= MAX_LEN && dst.len() >= 96))
-            {
+            } else if batch_no_esc && (flat || (any_pat == 0 && d >= MAX_LEN && dst.len() >= 96)) {
                 let l_win: &[u8; WIN4K] = lits[l_at..l_at + WIN4K].try_into().unwrap();
                 let (nd, lr) = copy_clamp_fast_v4x(t, dst, l_win, &x, m, d);
                 d = nd;
                 l_at += lr;
-            } else if wide
-                && !batch_no_esc
-                && !wide_long_l
-                && !DELTA
-                && any_pat == 0
-                && max_off <= d
-            {
+            } else if WIDE && !batch_no_esc && !wide_long_l && any_pat == 0 && max_off <= d {
                 let l_win: &[u8; WIN4K] = lits[l_at..l_at + WIN4K].try_into().unwrap();
                 let (nd, lr) = copy_clamp_wide_nopat_v4x(t, dst, l_win, &x, m, d);
                 d = nd;
                 l_at += lr;
-            } else if batch_no_esc {
-                let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC_NONE>(
-                    t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
-                );
-                d = nd;
-                l_at = nl_at;
-                last = nlast;
-                gi = ngi;
             } else {
-                let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC>(
-                    t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
+                let (nd, nl_at, ngi) = copy_fallback_v4x(
+                    t,
+                    dst,
+                    lits,
+                    &x,
+                    esc,
+                    m,
+                    d,
+                    l_at,
+                    gi,
+                    flat,
+                    WIDE && !batch_no_esc,
+                    !batch_no_esc,
+                    &mut st[3],
                 );
                 d = nd;
                 l_at = nl_at;
-                last = nlast;
                 gi = ngi;
             }
-        } else if batch_no_esc {
-            let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC_NONE>(
-                t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
-            );
-            d = nd;
-            l_at = nl_at;
-            last = nlast;
-            gi = ngi;
         } else {
-            let (nd, nl_at, nlast, ngi) = copy_fallback_v4x::<DELTA, FLAT, ESC>(
-                t, dst, lits, &x, esc, m, d, l_at, last, gi, &mut st[3],
+            let (nd, nl_at, ngi) = copy_fallback_v4x(
+                t,
+                dst,
+                lits,
+                &x,
+                esc,
+                m,
+                d,
+                l_at,
+                gi,
+                flat,
+                WIDE && !batch_no_esc,
+                !batch_no_esc,
+                &mut st[3],
             );
             d = nd;
             l_at = nl_at;
-            last = nlast;
             gi = ngi;
         }
         ti += m;
@@ -1600,9 +1422,5 @@ pub(super) fn exec_v4x<const DELTA: bool, const FLAT: bool, const ESC: u8>(
 
     st[0] = d;
     st[1] = l_at;
-    st[2] = if DELTA {
-        last
-    } else {
-        _mm_cvtsi128_si32(_mm512_castsi512_si128(carry)) as u32 as usize
-    };
+    st[2] = _mm_cvtsi128_si32(_mm512_castsi512_si128(carry)) as u32 as usize;
 }

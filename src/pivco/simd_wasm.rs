@@ -31,7 +31,7 @@
 
 use archmage::prelude::*;
 
-use super::decode::ExecBufs;
+use super::decode::{ExecBufs, MergeShuf};
 use super::scalar::{select_out, select_src_out};
 use super::{ARENA_SLACK, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128, OP_V512, OP_VV, Op};
 
@@ -47,50 +47,36 @@ macro_rules! unroll8 {
     };
 }
 
-/// 16-byte-aligned merge shuffle tables (`SHUF0[m0] + SHUF1[m1]` gives R-indices in `0..16`
-/// and L-indices as `255 - l_idx`, so `!x` gives L-indices in `0..16` and `>= 240` for R).
-#[repr(align(16))]
-struct AlignedMergeTab([[u8; 16]; 256]);
-
-const fn merge_tabs() -> ([[u8; 16]; 256], [[u8; 16]; 256]) {
-    let mut t0 = [[0u8; 16]; 256];
-    let mut t1 = [[0u8; 16]; 256];
-    let mut m = 0usize;
-    while m < 256 {
+/// Lazily initializes the 8 KiB WASM128 merge shuffle table inside `pivco::Decoder`
+/// so zero static data bytes are embedded in linked WASM binaries (`shuf[0][m0] + shuf[1][m1]`
+/// gives R-indices in `0..16` and L-indices as `255 - l_idx`, so `!x` gives L-indices in `0..16`).
+#[inline(never)]
+pub(crate) fn init_merge_shuf(t: &mut MergeShuf) {
+    for m in 0..256usize {
         let pop = (m as u32).count_ones() as u8;
         let (mut rs, mut rc) = (0u8, 0u8);
-        let mut i = 0usize;
-        while i < 8 {
+        for i in 0..8usize {
             if (m >> i) & 1 != 0 {
-                t0[m][i] = rs;
+                t[0][m][i] = rs;
                 rs += 1;
             } else {
-                t0[m][i] = 255 - rc;
+                t[0][m][i] = 255 - rc;
                 rc += 1;
             }
-            t0[m][8 + i] = pop;
-            i += 1;
+            t[0][m][8 + i] = pop;
         }
         (rs, rc) = (0, 0);
-        i = 0;
-        while i < 8 {
+        for i in 0..8usize {
             if (m >> i) & 1 != 0 {
-                t1[m][8 + i] = rs;
+                t[1][m][8 + i] = rs;
                 rs += 1;
             } else {
-                t1[m][8 + i] = 247 - rc;
+                t[1][m][8 + i] = 247 - rc;
                 rc += 1;
             }
-            i += 1;
         }
-        m += 1;
     }
-    (t0, t1)
 }
-
-const MERGE_TABS: ([[u8; 16]; 256], [[u8; 16]; 256]) = merge_tabs();
-static SHUF0: AlignedMergeTab = AlignedMergeTab(MERGE_TABS.0);
-static SHUF1: AlignedMergeTab = AlignedMergeTab(MERGE_TABS.1);
 
 #[repr(align(16))]
 struct AlignedNatTabs {
@@ -129,9 +115,14 @@ static NAT_TABS: AlignedNatTabs = nat_unpack_tabs();
 const WIN16_LEN: usize = 65536 + 80;
 
 #[attune(wrap, import_intrinsics)]
-pub(crate) fn exec_wasm(t: Wasm128Token, ops: &[Op], bufs: &mut ExecBufs<'_>) -> Result<(), usize> {
+pub(crate) fn exec_wasm(
+    t: Wasm128Token,
+    ops: &[Op],
+    bufs: &mut ExecBufs<'_>,
+    shuf: &MergeShuf,
+) -> Result<(), usize> {
     for (i, op) in ops.iter().enumerate() {
-        if !exec_op(t, bufs, op) {
+        if !exec_op(t, bufs, op, shuf) {
             return Err(i);
         }
     }
@@ -139,7 +130,7 @@ pub(crate) fn exec_wasm(t: Wasm128Token, ops: &[Op], bufs: &mut ExecBufs<'_>) ->
 }
 
 #[attune(wasm128, import_intrinsics)]
-fn exec_op(t: Wasm128Token, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
+fn exec_op(t: Wasm128Token, bufs: &mut ExecBufs<'_>, op: &Op, shuf: &MergeShuf) -> bool {
     let (k, d, bm_off, out_off) = (
         op.k as usize,
         usize::from(op.d),
@@ -169,9 +160,9 @@ fn exec_op(t: Wasm128Token, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
             let r: &[u8; WIN16_LEN] = src_buf[ro..ro + WIN16_LEN].try_into().unwrap();
             let nr = if vv {
                 let l: &[u8; WIN16_LEN] = src_buf[lo..lo + WIN16_LEN].try_into().unwrap();
-                merge_vv_wasm(t, out, bm, l, r)
+                merge_vv_wasm(t, shuf, out, bm, l, r)
             } else {
-                merge_cv_wasm(t, out, bm, r, op.p)
+                merge_cv_wasm(t, shuf, out, bm, r, op.p)
             };
             nr == op.kr as usize
         }
@@ -264,9 +255,9 @@ fn ld16_win(_t: Wasm128Token, s: &[u8; WIN16_LEN], off: usize) -> v128 {
 
 #[attune(wasm128, import_intrinsics)]
 #[inline(always)]
-fn merge_idx(_t: Wasm128Token, m: u16) -> v128 {
-    let a = v128_load(&SHUF0.0[usize::from(m as u8)]);
-    let b = v128_load(&SHUF1.0[usize::from(m >> 8)]);
+fn merge_idx(_t: Wasm128Token, shuf: &MergeShuf, m: u16) -> v128 {
+    let a = v128_load(&shuf[0][usize::from(m as u8)]);
+    let b = v128_load(&shuf[1][usize::from(m >> 8)]);
     i8x16_add(a, b)
 }
 
@@ -311,6 +302,7 @@ fn store_exact(_t: Wasm128Token, dst: &mut [u8], v: v128) {
 #[inline(never)]
 fn merge_vv_wasm(
     t: Wasm128Token,
+    shuf: &MergeShuf,
     out: &mut [u8],
     bm: &[u8],
     l: &[u8; WIN16_LEN],
@@ -351,23 +343,23 @@ fn merge_vv_wasm(
         let o3 = o2 + pc2;
         let tot = o3 + pc3;
 
-        let x0 = merge_idx(t, m0);
+        let x0 = merge_idx(t, shuf, m0);
         let v0 = v128_or(u8x16_swizzle(r0, x0), u8x16_swizzle(l0, v128_not(x0)));
         v128_store(<&mut [u8; 16]>::try_from(&mut o[0..16]).unwrap(), v0);
 
-        let x1 = merge_idx(t, m1);
+        let x1 = merge_idx(t, shuf, m1);
         let r1 = v128_load(<&[u8; 16]>::try_from(&rwin[o1..o1 + 16]).unwrap());
         let l1 = v128_load(<&[u8; 16]>::try_from(&lwin[16 - o1..32 - o1]).unwrap());
         let v1 = v128_or(u8x16_swizzle(r1, x1), u8x16_swizzle(l1, v128_not(x1)));
         v128_store(<&mut [u8; 16]>::try_from(&mut o[16..32]).unwrap(), v1);
 
-        let x2 = merge_idx(t, m2);
+        let x2 = merge_idx(t, shuf, m2);
         let r2 = v128_load(<&[u8; 16]>::try_from(&rwin[o2..o2 + 16]).unwrap());
         let l2 = v128_load(<&[u8; 16]>::try_from(&lwin[32 - o2..48 - o2]).unwrap());
         let v2 = v128_or(u8x16_swizzle(r2, x2), u8x16_swizzle(l2, v128_not(x2)));
         v128_store(<&mut [u8; 16]>::try_from(&mut o[32..48]).unwrap(), v2);
 
-        let x3 = merge_idx(t, m3);
+        let x3 = merge_idx(t, shuf, m3);
         let r3 = v128_load(<&[u8; 16]>::try_from(&rwin[o3..o3 + 16]).unwrap());
         let l3 = v128_load(<&[u8; 16]>::try_from(&lwin[48 - o3..64 - o3]).unwrap());
         let v3 = v128_or(u8x16_swizzle(r3, x3), u8x16_swizzle(l3, v128_not(x3)));
@@ -380,7 +372,7 @@ fn merge_vv_wasm(
     let (mut oi, mut bi) = (0usize, 0usize);
     while out_rest.len() - oi >= 16 {
         let m = u16::from_le_bytes([bm_rest[bi], bm_rest[bi + 1]]);
-        let x = merge_idx(t, m);
+        let x = merge_idx(t, shuf, m);
         let y = u8x16_swizzle(ld16_win(t, r, nr), x);
         let z = u8x16_swizzle(ld16_win(t, l, nl), v128_not(x));
         v128_store(
@@ -396,7 +388,7 @@ fn merge_vv_wasm(
     let rem = out_rest.len() - oi;
     if rem != 0 {
         let m = tail_bits(&bm_rest[bi..], rem);
-        let x = merge_idx(t, m);
+        let x = merge_idx(t, shuf, m);
         let y = u8x16_swizzle(ld16_win(t, r, nr), x);
         let z = u8x16_swizzle(ld16_win(t, l, nl), v128_not(x));
         nr += m.count_ones() as usize;
@@ -407,7 +399,14 @@ fn merge_vv_wasm(
 
 #[attune(wasm128, import_intrinsics)]
 #[inline(never)]
-fn merge_cv_wasm(t: Wasm128Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN16_LEN], p: u8) -> usize {
+fn merge_cv_wasm(
+    t: Wasm128Token,
+    shuf: &MergeShuf,
+    out: &mut [u8],
+    bm: &[u8],
+    r: &[u8; WIN16_LEN],
+    p: u8,
+) -> usize {
     let pv = u8x16_splat(p);
     let v15 = u8x16_splat(15);
     let mut nr = 0usize;
@@ -435,21 +434,21 @@ fn merge_cv_wasm(t: Wasm128Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN16_LEN]
         let o2 = o1 + pc1;
         let o3 = o2 + pc2;
 
-        let x0 = merge_idx(t, m0);
+        let x0 = merge_idx(t, shuf, m0);
         let v0 = v128_or(u8x16_swizzle(r0, x0), v128_andnot(pv, u8x16_le(x0, v15)));
         v128_store(<&mut [u8; 16]>::try_from(&mut o[0..16]).unwrap(), v0);
 
-        let x1 = merge_idx(t, m1);
+        let x1 = merge_idx(t, shuf, m1);
         let r1 = v128_load(<&[u8; 16]>::try_from(&rwin[o1..o1 + 16]).unwrap());
         let v1 = v128_or(u8x16_swizzle(r1, x1), v128_andnot(pv, u8x16_le(x1, v15)));
         v128_store(<&mut [u8; 16]>::try_from(&mut o[16..32]).unwrap(), v1);
 
-        let x2 = merge_idx(t, m2);
+        let x2 = merge_idx(t, shuf, m2);
         let r2 = v128_load(<&[u8; 16]>::try_from(&rwin[o2..o2 + 16]).unwrap());
         let v2 = v128_or(u8x16_swizzle(r2, x2), v128_andnot(pv, u8x16_le(x2, v15)));
         v128_store(<&mut [u8; 16]>::try_from(&mut o[32..48]).unwrap(), v2);
 
-        let x3 = merge_idx(t, m3);
+        let x3 = merge_idx(t, shuf, m3);
         let r3 = v128_load(<&[u8; 16]>::try_from(&rwin[o3..o3 + 16]).unwrap());
         let v3 = v128_or(u8x16_swizzle(r3, x3), v128_andnot(pv, u8x16_le(x3, v15)));
         v128_store(<&mut [u8; 16]>::try_from(&mut o[48..64]).unwrap(), v3);
@@ -460,7 +459,7 @@ fn merge_cv_wasm(t: Wasm128Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN16_LEN]
     let (mut oi, mut bi) = (0usize, 0usize);
     while out_rest.len() - oi >= 16 {
         let m = u16::from_le_bytes([bm_rest[bi], bm_rest[bi + 1]]);
-        let x = merge_idx(t, m);
+        let x = merge_idx(t, shuf, m);
         let y = u8x16_swizzle(ld16_win(t, r, nr), x);
         let v = v128_or(y, v128_andnot(pv, u8x16_le(x, v15)));
         v128_store(
@@ -474,7 +473,7 @@ fn merge_cv_wasm(t: Wasm128Token, out: &mut [u8], bm: &[u8], r: &[u8; WIN16_LEN]
     let rem = out_rest.len() - oi;
     if rem != 0 {
         let m = tail_bits(&bm_rest[bi..], rem);
-        let x = merge_idx(t, m);
+        let x = merge_idx(t, shuf, m);
         let y = u8x16_swizzle(ld16_win(t, r, nr), x);
         let v = v128_or(y, v128_andnot(pv, u8x16_le(x, v15)));
         nr += m.count_ones() as usize;
@@ -661,21 +660,90 @@ fn vert_unpack_d<const D: usize, const QN: usize, const OB: usize, const SB: usi
     }
 }
 
+/// Compact dynamic-depth LUT lookup for `OP_V128` (`<= 384` tail symbols) and `OP_NAT`
+/// (`<= 127` tail symbols), avoiding 12 redundant depth-specialized WASM copies.
 #[attune(wasm128, import_intrinsics)]
+#[inline(never)]
+fn lut_lookup_dyn(_t: Wasm128Token, code: v128, d: usize, lut: &[u8]) -> v128 {
+    let lut_lo: &[[u8; 16]; 4] = lut[0..64].as_chunks::<16>().0.try_into().unwrap();
+    let mut sym = u8x16_swizzle(v128_load(&lut_lo[0]), code);
+    if d >= 5 {
+        let m16 = u8x16_splat(16);
+        sym = v128_or(
+            sym,
+            u8x16_swizzle(v128_load(&lut_lo[1]), i8x16_sub(code, m16)),
+        );
+        if d >= 6 {
+            let m32 = u8x16_splat(32);
+            let m48 = u8x16_splat(48);
+            sym = v128_or(
+                sym,
+                u8x16_swizzle(v128_load(&lut_lo[2]), i8x16_sub(code, m32)),
+            );
+            sym = v128_or(
+                sym,
+                u8x16_swizzle(v128_load(&lut_lo[3]), i8x16_sub(code, m48)),
+            );
+            if d == 7 {
+                let hi: &[[u8; 16]; 4] = lut[64..128].as_chunks::<16>().0.try_into().unwrap();
+                let c_hi = i8x16_sub(code, u8x16_splat(64));
+                sym = v128_or(sym, u8x16_swizzle(v128_load(&hi[0]), c_hi));
+                sym = v128_or(sym, u8x16_swizzle(v128_load(&hi[1]), i8x16_sub(c_hi, m16)));
+                sym = v128_or(sym, u8x16_swizzle(v128_load(&hi[2]), i8x16_sub(c_hi, m32)));
+                sym = v128_or(sym, u8x16_swizzle(v128_load(&hi[3]), i8x16_sub(c_hi, m48)));
+            }
+        }
+    }
+    sym
+}
+
+/// Compact runtime-depth `OP_V128` vertical unpacker (`<= 384` tail symbols per flat region).
+#[attune(wasm128, import_intrinsics)]
+#[inline(never)]
+fn vert_unpack_128_wasm(t: Wasm128Token, out: &mut [u8], src: &[u8], d: usize, lut: &[u8]) {
+    let mask = u8x16_splat(((1u32 << d) - 1) as u8);
+    let (out16, _) = out.as_chunks_mut::<16>();
+    let (src16, _) = src.as_chunks::<16>();
+    for (ob, sb) in out16
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(src16.chunks_exact(d))
+    {
+        for (s, out_slot) in ob.iter_mut().enumerate() {
+            let bit = s * d;
+            let b0 = bit >> 3;
+            let r0 = (bit & 7) as u32;
+            let c0 = v128_load(&sb[b0]);
+            let code = if r0 == 0 {
+                v128_and(c0, mask)
+            } else if r0 + (d as u32) <= 8 {
+                v128_and(u8x16_shr(c0, r0), mask)
+            } else {
+                let c1 = v128_load(&sb[b0 + 1]);
+                let lo = u8x16_shr(c0, r0);
+                let hi = i8x16_shl(c1, 8 - r0);
+                v128_and(v128_or(lo, hi), mask)
+            };
+            v128_store(out_slot, lut_lookup_dyn(t, code, d, lut));
+        }
+    }
+}
+
+#[attune(wasm128, import_intrinsics)]
+#[inline(never)]
 fn vert_unpack_wasm(t: Wasm128Token, out: &mut [u8], src: &[u8], d: usize, wide: bool, lut: &[u8]) {
-    match (d, wide) {
-        (2, true) => vert_unpack_d::<2, 4, 32, 8>(t, out, src, lut),
-        (3, true) => vert_unpack_d::<3, 4, 32, 12>(t, out, src, lut),
-        (4, true) => vert_unpack_d::<4, 4, 32, 16>(t, out, src, lut),
-        (5, true) => vert_unpack_d::<5, 4, 32, 20>(t, out, src, lut),
-        (6, true) => vert_unpack_d::<6, 4, 32, 24>(t, out, src, lut),
-        (7, true) => vert_unpack_d::<7, 4, 32, 28>(t, out, src, lut),
-        (2, false) => vert_unpack_d::<2, 1, 8, 2>(t, out, src, lut),
-        (3, false) => vert_unpack_d::<3, 1, 8, 3>(t, out, src, lut),
-        (4, false) => vert_unpack_d::<4, 1, 8, 4>(t, out, src, lut),
-        (5, false) => vert_unpack_d::<5, 1, 8, 5>(t, out, src, lut),
-        (6, false) => vert_unpack_d::<6, 1, 8, 6>(t, out, src, lut),
-        (7, false) => vert_unpack_d::<7, 1, 8, 7>(t, out, src, lut),
+    if !wide {
+        vert_unpack_128_wasm(t, out, src, d, lut);
+        return;
+    }
+    match d {
+        2 => vert_unpack_d::<2, 4, 32, 8>(t, out, src, lut),
+        3 => vert_unpack_d::<3, 4, 32, 12>(t, out, src, lut),
+        4 => vert_unpack_d::<4, 4, 32, 16>(t, out, src, lut),
+        5 => vert_unpack_d::<5, 4, 32, 20>(t, out, src, lut),
+        6 => vert_unpack_d::<6, 4, 32, 24>(t, out, src, lut),
+        7 => vert_unpack_d::<7, 4, 32, 28>(t, out, src, lut),
         _ => {}
     }
 }
@@ -703,7 +771,7 @@ fn load_le_upto7(s: &[u8]) -> u64 {
 }
 
 /// Fast natural-layout scalar tail for `< 16` symbols (zero SIMD setup).
-#[inline(always)]
+#[inline(never)]
 fn nat_unpack_tail(out: &mut [u8], src: &[u8], du: usize, lut: &[u8]) {
     let mask = (1usize << du) - 1;
     let mut o = 0usize;
@@ -735,7 +803,10 @@ fn nat_unpack_tail(out: &mut [u8], src: &[u8], du: usize, lut: &[u8]) {
     }
 }
 
+/// Unified WASM128 natural-layout unpacker for `d = 2..=7` (`OP_NAT` always has `k <= 127`
+/// tail symbols per flat region, so one unified SIMD loop saves ~9.5 KB of WASM codegen).
 #[attune(wasm128, import_intrinsics)]
+#[inline(never)]
 fn nat_unpack_wasm(t: Wasm128Token, out: &mut [u8], src: &[u8], d: usize, lut: &[u8]) {
     if !(2..=7).contains(&d) {
         for (o, &c) in out.iter_mut().zip(src) {
@@ -747,88 +818,23 @@ fn nat_unpack_wasm(t: Wasm128Token, out: &mut [u8], src: &[u8], d: usize, lut: &
         nat_unpack_tail(out, src, d, lut);
         return;
     }
-    match d {
-        2 => nat_loop::<2>(t, out, src, lut),
-        3 => nat_loop::<3>(t, out, src, lut),
-        4 => nat_loop_d4(t, out, src, lut),
-        5 => nat_loop::<5>(t, out, src, lut),
-        6 => nat_loop::<6>(t, out, src, lut),
-        7 => nat_loop::<7>(t, out, src, lut),
-        _ => {}
-    }
-}
-
-#[attune(wasm128, import_intrinsics)]
-#[inline(never)]
-fn nat_loop_d4(_t: Wasm128Token, out: &mut [u8], src: &[u8], lut: &[u8]) {
-    let t0 = v128_load(<&[u8; 16]>::try_from(&lut[0..16]).unwrap());
-    let m0f = u8x16_splat(0x0f);
-    let (out16, out_tail) = out.as_chunks_mut::<16>();
-    let (src8, _) = src.as_chunks::<8>();
-    for (o, s) in out16.iter_mut().zip(src8) {
-        let raw = v128_load64_zero(s);
-        let lo = v128_and(raw, m0f);
-        let hi = u8x16_shr(raw, 4);
-        let code = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(lo, hi);
-        v128_store(o, u8x16_swizzle(t0, code));
-    }
-    if !out_tail.is_empty() {
-        nat_unpack_tail(out_tail, &src[out16.len() * 8..], 4, lut);
-    }
-}
-
-#[attune(wasm128, import_intrinsics)]
-#[inline(never)]
-fn nat_loop<const D: usize>(t: Wasm128Token, out: &mut [u8], src: &[u8], lut: &[u8]) {
-    let idx0 = v128_load(&NAT_TABS.idx[D][0]);
-    let idx1 = v128_load(&NAT_TABS.idx[D][1]);
-    let mul0 = v128_load(&NAT_TABS.mul[D][0]);
-    let mul1 = v128_load(&NAT_TABS.mul[D][1]);
-    let mask = u8x16_splat(((1u32 << D) - 1) as u8);
-    let lut_lo: &[[u8; 16]; 4] = lut[0..64].as_chunks::<16>().0.try_into().unwrap();
-    let tab0 = v128_load(&lut_lo[0]);
-    let tab1 = if D == 5 || D == 6 {
-        v128_load(&lut_lo[1])
-    } else {
-        tab0
-    };
-    let tab2 = if D == 6 { v128_load(&lut_lo[2]) } else { tab0 };
-    let tab3 = if D == 6 { v128_load(&lut_lo[3]) } else { tab0 };
-    let lut_hi: Option<&[[u8; 16]; 4]> = if D == 7 {
-        Some(lut[64..128].as_chunks::<16>().0.try_into().unwrap())
-    } else {
-        None
-    };
-
-    let step = 2 * D;
+    let idx0 = v128_load(&NAT_TABS.idx[d][0]);
+    let idx1 = v128_load(&NAT_TABS.idx[d][1]);
+    let mul0 = v128_load(&NAT_TABS.mul[d][0]);
+    let mul1 = v128_load(&NAT_TABS.mul[d][1]);
+    let mask = u8x16_splat(((1u32 << d) - 1) as u8);
+    let step = 2 * d;
     let n = out.len();
     let slen = src.len();
     let mut o = 0usize;
     let mut s = 0usize;
 
-    macro_rules! nat_step16 {
-        ($raw:expr) => {{
-            let lo16 = i16x8_mul(u8x16_swizzle($raw, idx0), mul0);
-            let hi16 = i16x8_mul(u8x16_swizzle($raw, idx1), mul1);
-            let packed = i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(
-                lo16, hi16,
-            );
-            let code = v128_and(packed, mask);
-            let sym = lut_lookup::<D>(t, code, [tab0, tab1, tab2, tab3], lut_lo, lut_hi);
-            v128_store(<&mut [u8; 16]>::try_from(&mut out[o..o + 16]).unwrap(), sym);
-            o += 16;
-            s += step;
-        }};
-    }
-
-    while o + 16 <= n && s + 16 <= slen {
-        let raw = v128_load(<&[u8; 16]>::try_from(&src[s..s + 16]).unwrap());
-        nat_step16!(raw);
-    }
     while o + 16 <= n {
-        let raw = if D == 2 {
+        let raw = if s + 16 <= slen {
+            v128_load(<&[u8; 16]>::try_from(&src[s..s + 16]).unwrap())
+        } else if d == 2 {
             v128_load32_zero(<&[u8; 4]>::try_from(&src[s..s + 4]).unwrap())
-        } else if D == 3 {
+        } else if d == 3 {
             let lo = u32::from_le_bytes(src[s..s + 4].try_into().unwrap());
             let hi = u16::from_le_bytes(src[s + 4..s + 6].try_into().unwrap());
             u64x2(u64::from(lo) | (u64::from(hi) << 32), 0)
@@ -838,10 +844,18 @@ fn nat_loop<const D: usize>(t: Wasm128Token, out: &mut [u8], src: &[u8], lut: &[
                 >> ((16 - step) * 8);
             u64x2(lo, hi)
         };
-        nat_step16!(raw);
+        let lo16 = i16x8_mul(u8x16_swizzle(raw, idx0), mul0);
+        let hi16 = i16x8_mul(u8x16_swizzle(raw, idx1), mul1);
+        let packed =
+            i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(lo16, hi16);
+        let code = v128_and(packed, mask);
+        let sym = lut_lookup_dyn(t, code, d, lut);
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[o..o + 16]).unwrap(), sym);
+        o += 16;
+        s += step;
     }
     if o < n {
-        nat_unpack_tail(&mut out[o..], &src[s..], D, lut);
+        nat_unpack_tail(&mut out[o..], &src[s..], d, lut);
     }
 }
 

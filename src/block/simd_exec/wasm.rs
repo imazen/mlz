@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), outlined zero-bounds-check
-// 8-op batched WASM128 executor (`WIN64K`/`WIN512K`/`WIN1M` + clamped continuation)
-// with entry-guarded zero-panic stream loads, single-branch `r = last.min(dr)` repeat dispatch,
-// per-8-op SWAR escape-free fast paths, `i8x16_bitmask` stream stats, and outlined cold handlers.
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), compact non-delta
+// zero-bounds-check 8-op batched WASM128 executor (`WIN64K`/`WIN512K` + clamped
+// continuation) with entry-guarded zero-panic stream loads, single-branch `r = last.min(dr)`
+// repeat dispatch, per-8-op SWAR escape-free fast paths + inline 4-pair escape paths,
+// `i8x16_bitmask` stream stats, and outlined cold short-offset repeat handler.
 
 use archmage::prelude::*;
 
@@ -26,14 +27,9 @@ use super::{MAX_LEN, OFF_TAB_NEON, cold_hint};
 // Pure-safe WASM128 (Wasm128Token) Register-Only 8-op Batched Executor + Stats
 // ============================================================================
 
-pub(super) const ESC_NONE: u8 = 0;
-pub(super) const ESC_SWAR: u8 = 1;
-pub(super) const ESC_DIRECT: u8 = 2;
-
 const WIN32K: usize = 32768 + 64;
 const WIN64K: usize = 65536 + 64;
 const WIN512K: usize = 524_288 + 64;
-const WIN1M: usize = 1_048_576 + 64;
 
 /// 16-byte-aligned pattern-repeat swizzle tables for `1 <= r < 16`.
 #[repr(align(16))]
@@ -144,104 +140,38 @@ struct WasmCursors {
     err: usize,
 }
 
-/// Outlined cold overlap store for short-offset repeats (`0 <= r < 32`) on a fixed window.
+/// Outlined cold short-offset / flat-clamped match store (`r < ml`) on clamped `dst`.
+/// Shared by both fixed-window and clamped executors to avoid per-`WIN` duplication.
 #[attune(wasm128, import_intrinsics)]
 #[cold]
 #[inline(never)]
-fn store_repeat_win<const WIN: usize, const DMASK: usize>(
-    _t: Wasm128Token,
-    d_win: &mut [u8; WIN],
-    dr: usize,
-    sr: usize,
-    r: usize,
-) {
-    let di = dr & DMASK;
-    let si = sr & DMASK;
-    let v0 = v128_load(<&[u8; 16]>::try_from(&d_win[si..si + 16]).unwrap());
-    if r == 0 || r >= 32 {
-        let v1 = v128_load(<&[u8; 16]>::try_from(&d_win[si + 16..si + 32]).unwrap());
-        v128_store(
-            <&mut [u8; 16]>::try_from(&mut d_win[di..di + 16]).unwrap(),
-            v0,
-        );
-        v128_store(
-            <&mut [u8; 16]>::try_from(&mut d_win[di + 16..di + 32]).unwrap(),
-            v1,
-        );
-    } else if r < 16 {
-        let a = u8x16_swizzle(v0, v128_load(&PERM0.0[r]));
-        let b = u8x16_swizzle(v0, v128_load(&PERM1.0[r]));
-        v128_store(
-            <&mut [u8; 16]>::try_from(&mut d_win[di..di + 16]).unwrap(),
-            a,
-        );
-        v128_store(
-            <&mut [u8; 16]>::try_from(&mut d_win[di + 16..di + 32]).unwrap(),
-            b,
-        );
-    } else {
-        v128_store(
-            <&mut [u8; 16]>::try_from(&mut d_win[di..di + 16]).unwrap(),
-            v0,
-        );
-        let s1 = (sr + 16) & DMASK;
-        let v1 = v128_load(<&[u8; 16]>::try_from(&d_win[s1..s1 + 16]).unwrap());
-        v128_store(
-            <&mut [u8; 16]>::try_from(&mut d_win[di + 16..di + 32]).unwrap(),
-            v1,
-        );
-    }
-}
-
-/// Outlined cold delta-short repeat (`r < 32`) on a fixed window.
-#[attune(wasm128, import_intrinsics)]
-#[cold]
-#[inline(never)]
-fn add_delta_short_win<const WIN: usize, const DMASK: usize>(
-    _t: Wasm128Token,
-    d_win: &[u8; WIN],
-    sr: usize,
-    r: usize,
-    la: v128,
-    lb: v128,
-) -> (v128, v128) {
-    let si = sr & DMASK;
-    let v0 = v128_load(<&[u8; 16]>::try_from(&d_win[si..si + 16]).unwrap());
-    let (ra, rb) = if r == 0 || r >= 32 {
-        (
-            v0,
-            v128_load(<&[u8; 16]>::try_from(&d_win[si + 16..si + 32]).unwrap()),
-        )
-    } else if r < 16 {
-        (
-            u8x16_swizzle(v0, v128_load(&PERM0.0[r])),
-            u8x16_swizzle(v0, v128_load(&PERM1.0[r])),
-        )
-    } else {
-        let mut buf = [0u8; 32];
-        buf[..r].copy_from_slice(&d_win[si..si + r]);
-        for j in r..32 {
-            buf[j] = buf[j - r];
-        }
-        (v0, v128_load(<&[u8; 16]>::try_from(&buf[16..32]).unwrap()))
-    };
-    (i8x16_add(la, ra), i8x16_add(lb, rb))
-}
-
-/// Outlined cold short-offset repeat (`0 <= r < 32`) on clamped `dst`.
-#[attune(wasm128, import_intrinsics)]
-#[cold]
-#[inline(never)]
-fn store_repeat_clamp(
+fn store_match_slow_clamp(
     _t: Wasm128Token,
     dst: &mut [u8],
     d_lim: usize,
     d: usize,
-    src: usize,
-    r: usize,
+    last: usize,
+    ml: usize,
+    flat: bool,
 ) {
     let di = d.min(d_lim);
-    let si = src.min(d_lim);
+    if flat {
+        let r = last.max(ml.min(MAX_LEN)).min(di);
+        let si = (di - r).min(d_lim);
+        let v0 = v128_load(<&[u8; 16]>::try_from(&dst[si..si + 16]).unwrap());
+        let v1 = v128_load(<&[u8; 16]>::try_from(&dst[si + 16..si + 32]).unwrap());
+        v128_store(
+            <&mut [u8; 16]>::try_from(&mut dst[di..di + 16]).unwrap(),
+            v0,
+        );
+        v128_store(
+            <&mut [u8; 16]>::try_from(&mut dst[di + 16..di + 32]).unwrap(),
+            v1,
+        );
+        return;
+    }
+    let r = last.min(di);
+    let si = (di - r).min(d_lim);
     let v0 = v128_load(<&[u8; 16]>::try_from(&dst[si..si + 16]).unwrap());
     if r == 0 || r >= 32 {
         let v1 = v128_load(<&[u8; 16]>::try_from(&dst[si + 16..si + 32]).unwrap());
@@ -266,7 +196,7 @@ fn store_repeat_clamp(
             <&mut [u8; 16]>::try_from(&mut dst[di..di + 16]).unwrap(),
             v0,
         );
-        let s1 = (src + 16).min(d_lim);
+        let s1 = (si + 16).min(d_lim);
         let v1 = v128_load(<&[u8; 16]>::try_from(&dst[s1..s1 + 16]).unwrap());
         v128_store(
             <&mut [u8; 16]>::try_from(&mut dst[di + 16..di + 32]).unwrap(),
@@ -275,90 +205,13 @@ fn store_repeat_clamp(
     }
 }
 
-/// Outlined cold delta-short repeat (`r < 32`) on clamped `dst`.
-#[attune(wasm128, import_intrinsics)]
-#[cold]
-#[inline(never)]
-fn add_delta_short_clamp(
-    _t: Wasm128Token,
-    dst: &[u8],
-    d_lim: usize,
-    src: usize,
-    r: usize,
-    la: v128,
-    lb: v128,
-) -> (v128, v128) {
-    let si = src.min(d_lim);
-    let v0 = v128_load(<&[u8; 16]>::try_from(&dst[si..si + 16]).unwrap());
-    let (ra, rb) = if r == 0 || r >= 32 {
-        (
-            v0,
-            v128_load(<&[u8; 16]>::try_from(&dst[si + 16..si + 32]).unwrap()),
-        )
-    } else if r < 16 {
-        (
-            u8x16_swizzle(v0, v128_load(&PERM0.0[r])),
-            u8x16_swizzle(v0, v128_load(&PERM1.0[r])),
-        )
-    } else {
-        let mut buf = [0u8; 32];
-        buf[..r].copy_from_slice(&dst[si..si + r]);
-        for j in r..32 {
-            buf[j] = buf[j - r];
-        }
-        (v0, v128_load(<&[u8; 16]>::try_from(&buf[16..32]).unwrap()))
-    };
-    (i8x16_add(la, ra), i8x16_add(lb, rb))
-}
-
-/// Outlined cold long-match copy (`ml >= 33`) on clamped `dst`.
-#[attune(wasm128, import_intrinsics)]
-#[cold]
-#[inline(never)]
-fn copy_long_match_clamp(
-    _t: Wasm128Token,
-    dst: &mut [u8],
-    d_lim: usize,
-    d: usize,
-    src: usize,
-    ml: usize,
-) {
-    macro_rules! cp32 {
-        ($off:expr) => {{
-            let si = (src + $off).min(d_lim);
-            let di = (d + $off).min(d_lim);
-            let a = v128_load(<&[u8; 16]>::try_from(&dst[si..si + 16]).unwrap());
-            let b = v128_load(<&[u8; 16]>::try_from(&dst[si + 16..si + 32]).unwrap());
-            v128_store(<&mut [u8; 16]>::try_from(&mut dst[di..di + 16]).unwrap(), a);
-            v128_store(
-                <&mut [u8; 16]>::try_from(&mut dst[di + 16..di + 32]).unwrap(),
-                b,
-            );
-        }};
-    }
-    cp32!(32);
-    cp32!(64);
-    let mut off = 96usize;
-    while off < ml {
-        cp32!(off);
-        cp32!(off + 32);
-        off += 64;
-    }
-}
-
 /// Outlined zero-bounds-check `b == 0` fixed-window 8-op WASM128 loop.
 /// Entry-guards `tok/ll/offc/raw.len() >= 8` so LLVM eliminates all per-batch panic checks,
-/// and uses a single-branch `r = last.min(dr)` repeat check.
+/// uses a single-branch `r = last.min(dr)` repeat check, and shares the cold repeat helper.
 #[attune(wasm128, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_win_wasm<
-    const DELTA: bool,
-    const FLAT: bool,
-    const ESC_MODE: u8,
-    const WIN: usize,
-    const DMASK: usize,
->(
+fn run_win_wasm<const WIN: usize, const DMASK: usize>(
     t: Wasm128Token,
     dst: &mut [u8],
     lits: &[u8],
@@ -367,26 +220,18 @@ fn run_win_wasm<
     offc: &[u8],
     raw: &[u8],
     esc: &[u8],
+    flat: bool,
     cur: &mut WasmCursors,
 ) {
-    if dst.len() < WIN
-        || tok.len() < 8
-        || ll.len() < 8
-        || offc.len() < 8
-        || raw.len() < 8
-        || (ESC_MODE != ESC_NONE && esc.is_empty())
-    {
+    if dst.len() < WIN || tok.len() < 8 || ll.len() < 8 || offc.len() < 8 || raw.len() < 8 {
         return;
     }
     let tok_lim = tok.len() - 8;
     let ll_lim = ll.len() - 8;
     let offc_lim = offc.len() - 8;
     let raw_lim = raw.len() - 8;
-    let esc_lim = if ESC_MODE == ESC_NONE {
-        0
-    } else {
-        esc.len() - 1
-    };
+    let esc_safe = if esc.is_empty() { &[0u8][..] } else { esc };
+    let esc_lim = esc_safe.len() - 1;
     const ONES: u64 = 0x0101_0101_0101_0101;
 
     let mut d = cur.d;
@@ -448,39 +293,18 @@ fn run_win_wasm<
 
         macro_rules! run_op_z {
             ($no_esc_op:expr, $ml_expr:expr, $len_expr:expr, $o_expr:expr) => {{
-                let (mut la, mut lb) = ld32_m!(l_win, lr, 0x7FFF);
-                if DELTA {
-                    let r = if FLAT {
-                        last.max(MAX_LEN).min(dr)
-                    } else {
-                        last.min(dr)
-                    };
-                    if FLAT || r >= MAX_LEN {
-                        let (ra, rb) = ld32_m!(d_win, dr - r, DMASK);
-                        la = i8x16_add(la, ra);
-                        lb = i8x16_add(lb, rb);
-                    } else {
-                        (la, lb) = add_delta_short_win::<WIN, DMASK>(t, d_win, dr - r, r, la, lb);
-                    }
-                }
+                let (la, lb) = ld32_m!(l_win, lr, 0x7FFF);
                 st32_m!(d_win, dr, DMASK, la, lb);
-
                 let mut len = $len_expr;
                 if !$no_esc_op && len >= 33 {
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     len = 33 + e;
-                    let (a1, b1) = ld32_m!(l_win, lr + 32, 0x7FFF);
-                    st32_m!(d_win, dr + 32, DMASK, a1, b1);
-                    let (a2, b2) = ld32_m!(l_win, lr + 64, 0x7FFF);
-                    st32_m!(d_win, dr + 64, DMASK, a2, b2);
-                    if len > 96 {
-                        let mut off = 96usize;
-                        while off < len {
-                            let (ca, cb) = ld32_m!(l_win, lr + off, 0x7FFF);
-                            st32_m!(d_win, dr + off, DMASK, ca, cb);
-                            off += 32;
-                        }
+                    let mut off = 32usize;
+                    while off < len {
+                        let (ca, cb) = ld32_m!(l_win, lr + off, 0x7FFF);
+                        st32_m!(d_win, dr + off, DMASK, ca, cb);
+                        off += 32;
                     }
                 }
                 dr += len;
@@ -492,38 +316,32 @@ fn run_win_wasm<
                 }
 
                 let mut ml = $ml_expr;
-                let r = if FLAT {
-                    let m = if $no_esc_op { ml } else { ml.min(MAX_LEN) };
-                    last.max(m).min(dr)
-                } else {
-                    last.min(dr)
-                };
+                let r = last.min(dr);
                 let sr = dr - r;
-                if !FLAT && ($no_esc_op && r < ml || !$no_esc_op && r < ml.min(MAX_LEN)) {
+                if ($no_esc_op && r < ml) || (!$no_esc_op && r < ml.min(MAX_LEN)) {
                     cold_hint();
-                    store_repeat_win::<WIN, DMASK>(t, d_win, dr, sr, r);
+                    store_match_slow_clamp(t, d_win, WIN - 32, dr, last, ml, flat);
                 } else {
                     let (ma, mb) = ld32_m!(d_win, sr, DMASK);
                     st32_m!(d_win, dr, DMASK, ma, mb);
                 }
                 if !$no_esc_op && ml >= 33 {
-                    if !FLAT && r < MAX_LEN {
+                    if !flat && r < MAX_LEN {
                         cur.err = 1;
                     }
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let sr_e = if flat {
+                        dr - last.max(MAX_LEN).min(dr)
+                    } else {
+                        sr
+                    };
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     ml = 33 + e;
-                    let (a1, b1) = ld32_m!(d_win, sr + 32, DMASK);
-                    st32_m!(d_win, dr + 32, DMASK, a1, b1);
-                    let (a2, b2) = ld32_m!(d_win, sr + 64, DMASK);
-                    st32_m!(d_win, dr + 64, DMASK, a2, b2);
-                    if ml > 96 {
-                        let mut off = 96usize;
-                        while off < ml {
-                            let (ca, cb) = ld32_m!(d_win, sr + off, DMASK);
-                            st32_m!(d_win, dr + off, DMASK, ca, cb);
-                            off += 32;
-                        }
+                    let mut off = 32usize;
+                    while off < ml {
+                        let (ca, cb) = ld32_m!(d_win, sr_e + off, DMASK);
+                        st32_m!(d_win, dr + off, DMASK, ca, cb);
+                        off += 32;
                     }
                 }
                 dr += ml;
@@ -563,44 +381,24 @@ fn run_win_wasm<
                 }};
             }
 
-            macro_rules! run4pairs_z {
-                (true) => {{
-                    let (mut tw0, tw1) = (tw as u32, (tw >> 32) as u32);
-                    let (mut lw0, lw1) = (lw as u32, (lw >> 32) as u32);
-                    let (mut sw0, sw1) = (sw as u32, (sw >> 32) as u32);
-                    for half in 0..2 {
-                        run_pair32_z!(true, tw0, lw0, sw0);
-                        run_pair32_z!(true, tw0 >> 16, lw0 >> 16, sw0 >> 16);
-                        if half == 0 {
-                            tw0 = tw1;
-                            lw0 = lw1;
-                            sw0 = sw1;
-                        }
-                    }
-                }};
-                (false) => {{
-                    let (mut tw_r, mut lw_r, mut sw_r) = (tw, lw, sw);
-                    for _ in 0..4 {
-                        run_pair32_z!(false, tw_r as u32, lw_r as u32, sw_r as u32);
-                        tw_r >>= 16;
-                        lw_r >>= 16;
-                        sw_r >>= 16;
-                    }
-                }};
-            }
-
-            if ESC_MODE == ESC_NONE {
-                run4pairs_z!(true);
-            } else if ESC_MODE == ESC_DIRECT {
-                run4pairs_z!(false);
-            } else if (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f))
-                & 0x8080_8080_8080_8080)
+            if (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f)) & 0x8080_8080_8080_8080)
                 == 0
             {
-                run4pairs_z!(true);
+                let (mut tw_r, mut lw_r, mut sw_r) = (tw, lw, sw);
+                for _ in 0..4 {
+                    run_pair32_z!(true, tw_r as u32, lw_r as u32, sw_r as u32);
+                    tw_r >>= 16;
+                    lw_r >>= 16;
+                    sw_r >>= 16;
+                }
             } else {
-                cold_hint();
-                run4pairs_z!(false);
+                let (mut tw_r, mut lw_r, mut sw_r) = (tw, lw, sw);
+                for _ in 0..4 {
+                    run_pair32_z!(false, tw_r as u32, lw_r as u32, sw_r as u32);
+                    tw_r >>= 16;
+                    lw_r >>= 16;
+                    sw_r >>= 16;
+                }
             }
 
             if !(left >= 8 && dr <= d_lim_w && lr <= l_lim_w) {
@@ -626,7 +424,7 @@ fn run_win_wasm<
 #[attune(wasm128, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
+fn run_clamp_wasm(
     t: Wasm128Token,
     dst: &mut [u8],
     lits: &[u8],
@@ -635,15 +433,10 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
     offc: &[u8],
     raw: &[u8],
     esc: &[u8],
+    flat: bool,
     cur: &mut WasmCursors,
 ) {
-    if dst.len() < 96
-        || tok.len() < 8
-        || ll.len() < 8
-        || offc.len() < 8
-        || raw.len() < 8
-        || (ESC_MODE != ESC_NONE && esc.is_empty())
-    {
+    if dst.len() < 96 || tok.len() < 8 || ll.len() < 8 || offc.len() < 8 || raw.len() < 8 {
         return;
     }
     let d_lim = dst.len() - 32;
@@ -651,11 +444,8 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
     let ll_lim = ll.len() - 8;
     let offc_lim = offc.len() - 8;
     let raw_lim = raw.len() - 8;
-    let esc_lim = if ESC_MODE == ESC_NONE {
-        0
-    } else {
-        esc.len() - 1
-    };
+    let esc_safe = if esc.is_empty() { &[0u8][..] } else { esc };
+    let esc_lim = esc_safe.len() - 1;
     const ONES: u64 = 0x0101_0101_0101_0101;
     let l_lim_w = 0x7FFF - 2432;
 
@@ -701,21 +491,8 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
 
         macro_rules! run_op_cl {
             ($no_esc_op:expr, $ml_expr:expr, $len_expr:expr, $o_expr:expr) => {{
-                let (mut la, mut lb) = ld32_l!(l_win, lr);
+                let (la, lb) = ld32_l!(l_win, lr);
                 let d0 = d.min(d_lim);
-                if DELTA {
-                    let r = if FLAT { last.max(MAX_LEN) } else { last };
-                    let rs = d0.saturating_sub(r);
-                    let eff = d0 - rs;
-                    if FLAT || eff >= MAX_LEN {
-                        let ra = v128_load(<&[u8; 16]>::try_from(&dst[rs..rs + 16]).unwrap());
-                        let rb = v128_load(<&[u8; 16]>::try_from(&dst[rs + 16..rs + 32]).unwrap());
-                        la = i8x16_add(la, ra);
-                        lb = i8x16_add(lb, rb);
-                    } else {
-                        (la, lb) = add_delta_short_clamp(t, dst, d_lim, rs, eff, la, lb);
-                    }
-                }
                 v128_store(
                     <&mut [u8; 16]>::try_from(&mut dst[d0..d0 + 16]).unwrap(),
                     la,
@@ -724,47 +501,24 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
                     <&mut [u8; 16]>::try_from(&mut dst[d0 + 16..d0 + 32]).unwrap(),
                     lb,
                 );
-
                 let mut len = $len_expr;
                 if !$no_esc_op && len >= 33 {
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     len = 33 + e;
-                    let (a1, b1) = ld32_l!(l_win, lr + 32);
-                    let d32 = (d + 32).min(d_lim);
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d32..d32 + 16]).unwrap(),
-                        a1,
-                    );
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d32 + 16..d32 + 32]).unwrap(),
-                        b1,
-                    );
-                    let (a2, b2) = ld32_l!(l_win, lr + 64);
-                    let d64 = (d + 64).min(d_lim);
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d64..d64 + 16]).unwrap(),
-                        a2,
-                    );
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d64 + 16..d64 + 32]).unwrap(),
-                        b2,
-                    );
-                    if len > 96 {
-                        let mut off = 96usize;
-                        while off < len {
-                            let (ca, cb) = ld32_l!(l_win, lr + off);
-                            let di = (d + off).min(d_lim);
-                            v128_store(
-                                <&mut [u8; 16]>::try_from(&mut dst[di..di + 16]).unwrap(),
-                                ca,
-                            );
-                            v128_store(
-                                <&mut [u8; 16]>::try_from(&mut dst[di + 16..di + 32]).unwrap(),
-                                cb,
-                            );
-                            off += 32;
-                        }
+                    let mut off = 32usize;
+                    while off < len {
+                        let (ca, cb) = ld32_l!(l_win, lr + off);
+                        let di = (d + off).min(d_lim);
+                        v128_store(
+                            <&mut [u8; 16]>::try_from(&mut dst[di..di + 16]).unwrap(),
+                            ca,
+                        );
+                        v128_store(
+                            <&mut [u8; 16]>::try_from(&mut dst[di + 16..di + 32]).unwrap(),
+                            cb,
+                        );
+                        off += 32;
                     }
                 }
                 d += len;
@@ -777,15 +531,10 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
 
                 let mut ml = $ml_expr;
                 let d1 = d.min(d_lim);
-                let src = if FLAT {
-                    let m = if $no_esc_op { ml } else { ml.min(MAX_LEN) };
-                    d1.saturating_sub(last.max(m))
-                } else {
-                    d1.saturating_sub(last)
-                };
-                if !FLAT && ($no_esc_op && last < ml || !$no_esc_op && last < ml.min(MAX_LEN)) {
+                let src = d1.saturating_sub(last);
+                if ($no_esc_op && last < ml) || (!$no_esc_op && last < ml.min(MAX_LEN)) {
                     cold_hint();
-                    store_repeat_clamp(t, dst, d_lim, d1, src, last);
+                    store_match_slow_clamp(t, dst, d_lim, d1, last, ml, flat);
                 } else {
                     let ma = v128_load(<&[u8; 16]>::try_from(&dst[src..src + 16]).unwrap());
                     let mb = v128_load(<&[u8; 16]>::try_from(&dst[src + 16..src + 32]).unwrap());
@@ -799,54 +548,32 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
                     );
                 }
                 if !$no_esc_op && ml >= 33 {
-                    if !FLAT && d1 - src < MAX_LEN {
+                    if !flat && last < MAX_LEN {
                         cur.err = 1;
                     }
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let src_e = if flat {
+                        d1.saturating_sub(last.max(MAX_LEN))
+                    } else {
+                        src
+                    };
+                    let e = usize::from(esc_safe[gi.min(esc_lim)]);
                     gi += 1;
                     ml = 33 + e;
-                    let s32 = (src + 32).min(d_lim);
-                    let d32 = (d + 32).min(d_lim);
-                    let a1 = v128_load(<&[u8; 16]>::try_from(&dst[s32..s32 + 16]).unwrap());
-                    let b1 = v128_load(<&[u8; 16]>::try_from(&dst[s32 + 16..s32 + 32]).unwrap());
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d32..d32 + 16]).unwrap(),
-                        a1,
-                    );
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d32 + 16..d32 + 32]).unwrap(),
-                        b1,
-                    );
-                    let s64 = (src + 64).min(d_lim);
-                    let d64 = (d + 64).min(d_lim);
-                    let a2 = v128_load(<&[u8; 16]>::try_from(&dst[s64..s64 + 16]).unwrap());
-                    let b2 = v128_load(<&[u8; 16]>::try_from(&dst[s64 + 16..s64 + 32]).unwrap());
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d64..d64 + 16]).unwrap(),
-                        a2,
-                    );
-                    v128_store(
-                        <&mut [u8; 16]>::try_from(&mut dst[d64 + 16..d64 + 32]).unwrap(),
-                        b2,
-                    );
-                    if ml > 96 {
-                        let mut off = 96usize;
-                        while off < ml {
-                            let si = (src + off).min(d_lim);
-                            let di = (d + off).min(d_lim);
-                            let ca = v128_load(<&[u8; 16]>::try_from(&dst[si..si + 16]).unwrap());
-                            let cb =
-                                v128_load(<&[u8; 16]>::try_from(&dst[si + 16..si + 32]).unwrap());
-                            v128_store(
-                                <&mut [u8; 16]>::try_from(&mut dst[di..di + 16]).unwrap(),
-                                ca,
-                            );
-                            v128_store(
-                                <&mut [u8; 16]>::try_from(&mut dst[di + 16..di + 32]).unwrap(),
-                                cb,
-                            );
-                            off += 32;
-                        }
+                    let mut off = 32usize;
+                    while off < ml {
+                        let si = (src_e + off).min(d_lim);
+                        let di = (d + off).min(d_lim);
+                        let ca = v128_load(<&[u8; 16]>::try_from(&dst[si..si + 16]).unwrap());
+                        let cb = v128_load(<&[u8; 16]>::try_from(&dst[si + 16..si + 32]).unwrap());
+                        v128_store(
+                            <&mut [u8; 16]>::try_from(&mut dst[di..di + 16]).unwrap(),
+                            ca,
+                        );
+                        v128_store(
+                            <&mut [u8; 16]>::try_from(&mut dst[di + 16..di + 32]).unwrap(),
+                            cb,
+                        );
+                        off += 32;
                     }
                 }
                 d += ml;
@@ -886,44 +613,24 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
                 }};
             }
 
-            macro_rules! run4pairs_cl {
-                (true) => {{
-                    let (mut tw0, tw1) = (tw as u32, (tw >> 32) as u32);
-                    let (mut lw0, lw1) = (lw as u32, (lw >> 32) as u32);
-                    let (mut sw0, sw1) = (sw as u32, (sw >> 32) as u32);
-                    for half in 0..2 {
-                        run_pair32_cl!(true, tw0, lw0, sw0);
-                        run_pair32_cl!(true, tw0 >> 16, lw0 >> 16, sw0 >> 16);
-                        if half == 0 {
-                            tw0 = tw1;
-                            lw0 = lw1;
-                            sw0 = sw1;
-                        }
-                    }
-                }};
-                (false) => {{
-                    let (mut tw_r, mut lw_r, mut sw_r) = (tw, lw, sw);
-                    for _ in 0..4 {
-                        run_pair32_cl!(false, tw_r as u32, lw_r as u32, sw_r as u32);
-                        tw_r >>= 16;
-                        lw_r >>= 16;
-                        sw_r >>= 16;
-                    }
-                }};
-            }
-
-            if ESC_MODE == ESC_NONE {
-                run4pairs_cl!(true);
-            } else if ESC_MODE == ESC_DIRECT {
-                run4pairs_cl!(false);
-            } else if (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f))
-                & 0x8080_8080_8080_8080)
+            if (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f)) & 0x8080_8080_8080_8080)
                 == 0
             {
-                run4pairs_cl!(true);
+                let (mut tw_r, mut lw_r, mut sw_r) = (tw, lw, sw);
+                for _ in 0..4 {
+                    run_pair32_cl!(true, tw_r as u32, lw_r as u32, sw_r as u32);
+                    tw_r >>= 16;
+                    lw_r >>= 16;
+                    sw_r >>= 16;
+                }
             } else {
-                cold_hint();
-                run4pairs_cl!(false);
+                let (mut tw_r, mut lw_r, mut sw_r) = (tw, lw, sw);
+                for _ in 0..4 {
+                    run_pair32_cl!(false, tw_r as u32, lw_r as u32, sw_r as u32);
+                    tw_r >>= 16;
+                    lw_r >>= 16;
+                    sw_r >>= 16;
+                }
             }
 
             if !(left >= 8 && lr <= l_lim_w) {
@@ -946,7 +653,7 @@ fn run_clamp_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
 
 #[attune(wrap, import_intrinsics)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn exec_batch_wasm<const DELTA: bool, const FLAT: bool, const ESC_MODE: u8>(
+pub(super) fn exec_batch_wasm(
     t: Wasm128Token,
     dst: &mut [u8],
     lits: &[u8],
@@ -957,6 +664,7 @@ pub(super) fn exec_batch_wasm<const DELTA: bool, const FLAT: bool, const ESC_MOD
     esc: &[u8],
     n: usize,
     pos0: usize,
+    flat: bool,
     st: &mut [usize; 4],
 ) {
     if n == 0 || dst.len() < 64 || lits.len() < 64 || raw.len() < 8 {
@@ -975,22 +683,14 @@ pub(super) fn exec_batch_wasm<const DELTA: bool, const FLAT: bool, const ESC_MOD
         err: st[3],
     };
 
-    if dst.len() >= WIN1M {
-        run_win_wasm::<DELTA, FLAT, ESC_MODE, WIN1M, 0xFFFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-        );
-    } else if dst.len() >= WIN512K {
-        run_win_wasm::<DELTA, FLAT, ESC_MODE, WIN512K, 0x7FFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-        );
+    if dst.len() >= WIN512K {
+        run_win_wasm::<WIN512K, 0x7FFFF>(t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur);
     } else if dst.len() >= WIN64K {
-        run_win_wasm::<DELTA, FLAT, ESC_MODE, WIN64K, 0xFFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-        );
+        run_win_wasm::<WIN64K, 0xFFFF>(t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur);
     }
 
     if cur.left >= 8 && cur.d >= 33 && dst.len() >= 96 && cur.l_at + WIN32K <= lits.len() {
-        run_clamp_wasm::<DELTA, FLAT, ESC_MODE>(t, dst, lits, tok, ll, offc, raw, esc, &mut cur);
+        run_clamp_wasm(t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur);
     }
 
     // Remainder (<8 ops, <96 B dst, or stored-literal tail without WIN32K slack).
@@ -1010,7 +710,6 @@ pub(super) fn exec_batch_wasm<const DELTA: bool, const FLAT: bool, const ESC_MOD
         let ll_lim = ll.len() - 8;
         let offc_lim = offc.len() - 8;
         let raw_lim = raw.len() - 8;
-        let esc_lim = esc.len().saturating_sub(1);
         const ONES: u64 = 0x0101_0101_0101_0101;
 
         macro_rules! load64_c {
@@ -1060,27 +759,13 @@ pub(super) fn exec_batch_wasm<const DELTA: bool, const FLAT: bool, const ESC_MOD
             ti += batch;
             left -= batch;
             for _ in 0..batch {
-                let (mut la, mut lb) = ld32_c!(lits, l_lim, l_at);
-                if DELTA {
-                    let r = if FLAT {
-                        last.max(MAX_LEN).min(d)
-                    } else {
-                        last.min(d)
-                    };
-                    if FLAT || r >= MAX_LEN {
-                        let (ra, rb) = ld32_c!(dst, d_lim, d - r);
-                        la = i8x16_add(la, ra);
-                        lb = i8x16_add(lb, rb);
-                    } else {
-                        (la, lb) = add_delta_short_clamp(t, dst, d_lim, d - r, r, la, lb);
-                    }
-                }
+                let (la, lb) = ld32_c!(lits, l_lim, l_at);
                 st32_c!(dst, d_lim, d, la, lb);
 
                 let mut len = (lw as u8) as usize;
-                if ESC_MODE != ESC_NONE && len >= 33 {
+                if len >= 33 {
                     cold_hint();
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc.get(gi).copied().unwrap_or(0));
                     gi += 1;
                     len = 33 + e;
                     let mut off = 32usize;
@@ -1103,33 +788,33 @@ pub(super) fn exec_batch_wasm<const DELTA: bool, const FLAT: bool, const ESC_MOD
                 }
 
                 let mut ml = ((tw as u8) >> 2) as usize;
-                let r = if FLAT {
-                    if last < ml {
-                        cold_hint();
-                        last.max(ml.min(MAX_LEN)).min(d)
-                    } else {
-                        last.min(d)
-                    }
+                let r = if flat {
+                    last.max(ml.min(MAX_LEN)).min(d)
                 } else {
                     last.min(d)
                 };
                 let src = d - r;
-                if !FLAT && r < ml {
+                if !flat && r < ml.min(MAX_LEN) {
                     cold_hint();
-                    store_repeat_clamp(t, dst, d_lim, d, src, r);
+                    store_match_slow_clamp(t, dst, d_lim, d, last, ml, false);
                 } else {
                     let (ma, mb) = ld32_c!(dst, d_lim, src);
                     st32_c!(dst, d_lim, d, ma, mb);
                 }
-                if ESC_MODE != ESC_NONE && ml >= 33 {
+                if ml >= 33 {
                     cold_hint();
-                    if !FLAT && r < MAX_LEN {
+                    if !flat && r < MAX_LEN {
                         cur.err = 1;
                     }
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc.get(gi).copied().unwrap_or(0));
                     gi += 1;
                     ml = 33 + e;
-                    copy_long_match_clamp(t, dst, d_lim, d, src, ml);
+                    let mut off = 32usize;
+                    while off < ml {
+                        let (ca, cb) = ld32_c!(dst, d_lim, src + off);
+                        st32_c!(dst, d_lim, d + off, ca, cb);
+                        off += 32;
+                    }
                 }
                 d += ml;
                 tw >>= 8;

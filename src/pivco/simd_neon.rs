@@ -26,17 +26,13 @@
 
 use archmage::prelude::*;
 
-use super::decode::ExecBufs;
+use super::decode::{ExecBufs, MergeShuf};
 use super::scalar::{select_out, select_src_out};
 use super::{ARENA_SLACK, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128, OP_V512, OP_VV, Op};
 
 #[repr(align(16))]
-struct AlignedMergeTabs([[[u8; 16]; 256]; 2]);
-
-#[repr(align(16))]
 struct AlignedNatTabs([[[u8; 16]; 4]; 8]);
 
-static MERGE_TAB: AlignedMergeTabs = AlignedMergeTabs(merge_tabs());
 static NAT_UNPACK_TAB: AlignedNatTabs = AlignedNatTabs(nat_unpack_tabs());
 const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 const CC_SEL0: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
@@ -44,13 +40,13 @@ const CC_SEL1: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3];
 
 const WIN16_LEN: usize = 65536 + 80;
 
-const fn merge_tabs() -> [[[u8; 16]; 256]; 2] {
-    let mut t = [[[0u8; 16]; 256]; 2];
-    let mut i = 0;
-    while i < 256 {
+/// Lazily initializes the 8 KiB NEON merge shuffle table inside `pivco::Decoder`
+/// so zero static `.rodata` bytes are embedded in linked binaries.
+#[inline(never)]
+pub(crate) fn init_merge_shuf(t: &mut MergeShuf) {
+    for i in 0..256usize {
         let mut pop = 0u8;
-        let mut j = 0;
-        while j < 8 {
+        for j in 0..8usize {
             if (i >> j) & 1 != 0 {
                 t[0][i][j] = pop;
                 t[1][i][j + 8] = pop.wrapping_neg();
@@ -60,15 +56,9 @@ const fn merge_tabs() -> [[[u8; 16]; 256]; 2] {
                 t[0][i][j] = v;
                 t[1][i][j + 8] = 8u8.wrapping_sub(v);
             }
-            j += 1;
         }
-        while j < 16 {
-            t[0][i][j] = pop;
-            j += 1;
-        }
-        i += 1;
+        t[0][i][8..16].fill(pop);
     }
-    t
 }
 
 const fn nat_unpack_tabs() -> [[[u8; 16]; 4]; 8] {
@@ -89,9 +79,14 @@ const fn nat_unpack_tabs() -> [[[u8; 16]; 4]; 8] {
 }
 
 #[attune(wrap, import_intrinsics)]
-pub(crate) fn exec_neon(t: NeonToken, ops: &[Op], bufs: &mut ExecBufs<'_>) -> Result<(), usize> {
+pub(crate) fn exec_neon(
+    t: NeonToken,
+    ops: &[Op],
+    bufs: &mut ExecBufs<'_>,
+    shuf: &MergeShuf,
+) -> Result<(), usize> {
     for (i, op) in ops.iter().enumerate() {
-        if !exec_op(t, bufs, op) {
+        if !exec_op(t, bufs, op, shuf) {
             return Err(i);
         }
     }
@@ -100,7 +95,7 @@ pub(crate) fn exec_neon(t: NeonToken, ops: &[Op], bufs: &mut ExecBufs<'_>) -> Re
 
 #[attune(neon, import_intrinsics)]
 #[inline(always)]
-fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
+fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op, shuf: &MergeShuf) -> bool {
     let (k, d, bm_off, out_off) = (
         op.k as usize,
         usize::from(op.d),
@@ -130,9 +125,9 @@ fn exec_op(t: NeonToken, bufs: &mut ExecBufs<'_>, op: &Op) -> bool {
             let r: &[u8; WIN16_LEN] = src_buf[ro..ro + WIN16_LEN].try_into().unwrap();
             if vv {
                 let l: &[u8; WIN16_LEN] = src_buf[lo..lo + WIN16_LEN].try_into().unwrap();
-                merge_neon::<true>(t, out, bm, l, r, 0, op.kr)
+                merge_neon::<true>(t, shuf, out, bm, l, r, 0, op.kr)
             } else {
-                merge_neon::<false>(t, out, bm, r, r, op.p, op.kr)
+                merge_neon::<false>(t, shuf, out, bm, r, r, op.p, op.kr)
             }
         }
         OP_CC => {
@@ -224,9 +219,9 @@ fn ld16_win(_t: NeonToken, s: &[u8; WIN16_LEN], off: usize) -> uint8x16_t {
 
 #[attune(neon, import_intrinsics)]
 #[inline(always)]
-fn merge_idx(_t: NeonToken, m: u64) -> uint8x16_t {
-    let t0 = &MERGE_TAB.0[0][(m & 0xFF) as usize];
-    let t1 = &MERGE_TAB.0[1][((m >> 8) & 0xFF) as usize];
+fn merge_idx(_t: NeonToken, shuf: &MergeShuf, m: u64) -> uint8x16_t {
+    let t0 = &shuf[0][(m & 0xFF) as usize];
+    let t1 = &shuf[1][((m >> 8) & 0xFF) as usize];
     vsubq_u8(vld1q_u8(t0), vld1q_u8(t1))
 }
 
@@ -270,8 +265,10 @@ fn tail_store(_t: NeonToken, mut dst: &mut [u8], v: uint8x16_t) {
 
 #[attune(neon, import_intrinsics)]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn merge_neon<const VV: bool>(
     t: NeonToken,
+    shuf: &MergeShuf,
     out: &mut [u8],
     bm: &[u8],
     l: &[u8; WIN16_LEN],
@@ -307,7 +304,7 @@ fn merge_neon<const VV: bool>(
         let pc = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vcreate_u8(m))))
             .wrapping_mul(0x0101_0101_0101_0101);
 
-        let i0 = merge_idx(t, m);
+        let i0 = merge_idx(t, shuf, m);
         let x0 = if VV {
             vqtbl1q_u8(l0, vsubq_u8(v240, i0))
         } else {
@@ -319,7 +316,7 @@ fn merge_neon<const VV: bool>(
         );
 
         let c1 = usize::from((pc >> 8) as u8) & 63;
-        let i1 = merge_idx(t, m >> 16);
+        let i1 = merge_idx(t, shuf, m >> 16);
         let r1 = vld1q_u8(<&[u8; 16]>::try_from(&rwin[c1..c1 + 16]).unwrap());
         let x1 = if VV {
             let l1_off = 16usize.wrapping_sub(c1) & 63;
@@ -334,7 +331,7 @@ fn merge_neon<const VV: bool>(
         );
 
         let c2 = usize::from((pc >> 24) as u8) & 63;
-        let i2 = merge_idx(t, m >> 32);
+        let i2 = merge_idx(t, shuf, m >> 32);
         let r2 = vld1q_u8(<&[u8; 16]>::try_from(&rwin[c2..c2 + 16]).unwrap());
         let x2 = if VV {
             let l2_off = 32usize.wrapping_sub(c2) & 63;
@@ -349,7 +346,7 @@ fn merge_neon<const VV: bool>(
         );
 
         let c3 = usize::from((pc >> 40) as u8) & 63;
-        let i3 = merge_idx(t, m >> 48);
+        let i3 = merge_idx(t, shuf, m >> 48);
         let r3 = vld1q_u8(<&[u8; 16]>::try_from(&rwin[c3..c3 + 16]).unwrap());
         let x3 = if VV {
             let l3_off = 48usize.wrapping_sub(c3) & 63;
@@ -373,7 +370,7 @@ fn merge_neon<const VV: bool>(
     let (bm2, _) = bm_main16.as_chunks::<2>();
     for (o, b) in out16.iter_mut().zip(bm2) {
         let m = u64::from(u16::from_le_bytes(*b));
-        let idx = merge_idx(t, m);
+        let idx = merge_idx(t, shuf, m);
         let x = if VV {
             vqtbl1q_u8(ld16_win(t, l, nl), vsubq_u8(v240, idx))
         } else {
@@ -389,7 +386,7 @@ fn merge_neon<const VV: bool>(
     let mut tail_v = vdupq_n_u8(0);
     if rem != 0 {
         let m = tail_bits(bm_tail, rem);
-        let idx = merge_idx(t, m);
+        let idx = merge_idx(t, shuf, m);
         let x = if VV {
             vqtbl1q_u8(ld16_win(t, l, nl), vsubq_u8(v240, idx))
         } else {

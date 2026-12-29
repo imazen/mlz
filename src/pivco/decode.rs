@@ -46,6 +46,25 @@ use super::{
 const BANK_LEN: usize = 2 * MAX_BLOCK_SIZE + ARENA_SLACK + 64;
 const MAX_OPS: usize = 384;
 
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+pub(crate) type MergeShuf = [[[u8; 16]; 256]; 2];
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+))]
+const SHUF_BYTES: usize = core::mem::size_of::<MergeShuf>();
+
 pub(crate) struct ExecBufs<'a> {
     pub(crate) buf0: &'a mut [u8],
     pub(crate) buf1: &'a mut [u8],
@@ -89,16 +108,35 @@ impl PivcoTier {
     }
 
     #[inline(always)]
-    fn exec(self, ops: &[Op], bufs: &mut ExecBufs<'_>) -> core::result::Result<(), usize> {
+    fn exec(
+        self,
+        ops: &[Op],
+        bufs: &mut ExecBufs<'_>,
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        ))]
+        shuf: Option<&MergeShuf>,
+    ) -> core::result::Result<(), usize> {
         match self {
             #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx512(tok) => super::simd_x86_avx512::exec_avx512(tok, ops, bufs),
             #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Avx2(tok) => super::simd_x86_avx2::exec_avx2(tok, ops, bufs),
+            Self::Avx2(tok) => {
+                super::simd_x86_avx2::exec_avx2(tok, ops, bufs, shuf.expect("shuf initialized"))
+            }
             #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
-            Self::Neon(tok) => super::simd_neon::exec_neon(tok, ops, bufs),
+            Self::Neon(tok) => {
+                super::simd_neon::exec_neon(tok, ops, bufs, shuf.expect("shuf initialized"))
+            }
             #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-            Self::Wasm128(tok) => super::simd_wasm::exec_wasm(tok, ops, bufs),
+            Self::Wasm128(tok) => {
+                super::simd_wasm::exec_wasm(tok, ops, bufs, shuf.expect("shuf initialized"))
+            }
             Self::Scalar => super::scalar::exec(ops, bufs),
         }
     }
@@ -107,14 +145,24 @@ impl PivcoTier {
 /// Reusable standalone PivCo-Huffman block decoder (`1..=65,535` bytes per block).
 ///
 /// Construction via [`Decoder::new`] allocates nothing. On first use, lazily allocates two
-/// disjoint ping-pong scratch banks (`<= ~280 KiB` total) and reuses them across calls with
-/// zero steady-state allocations.
+/// disjoint ping-pong scratch banks (`<= ~288 KiB` total, including any lazily generated
+/// 8 KiB SIMD merge shuffle table) and reuses them across calls with zero steady-state allocations.
 #[derive(Default)]
 pub struct Decoder {
     buf0: Vec<u8>,
     buf1: Vec<u8>,
     ops: Vec<Op>,
+    #[cfg(not(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")))]
     tier: Option<PivcoTier>,
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    shuf: Vec<u8>,
 }
 
 impl core::fmt::Debug for Decoder {
@@ -133,19 +181,69 @@ impl Decoder {
             buf0: Vec::new(),
             buf1: Vec::new(),
             ops: Vec::new(),
+            #[cfg(not(all(
+                feature = "simd",
+                target_arch = "wasm32",
+                target_feature = "simd128"
+            )))]
             tier: None,
+            #[cfg(all(
+                feature = "simd",
+                any(
+                    all(target_arch = "x86_64", target_feature = "sse2"),
+                    all(target_arch = "aarch64", target_endian = "little"),
+                    all(target_arch = "wasm32", target_feature = "simd128")
+                )
+            ))]
+            shuf: Vec::new(),
         }
     }
 
-    /// Upper bound in bytes on retained internal scratch memory (~275 KiB max).
+    /// Upper bound in bytes on retained internal scratch memory (~288 KiB max).
     #[inline]
     pub const fn working_memory_bound() -> usize {
-        2 * (BANK_LEN + 64) + MAX_OPS * core::mem::size_of::<Op>()
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        ))]
+        let shuf_bound = SHUF_BYTES + 64;
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        )))]
+        let shuf_bound = 0;
+        2 * (BANK_LEN + 64) + MAX_OPS * core::mem::size_of::<Op>() + shuf_bound
     }
 
     /// Approximate heap bytes currently retained by internal ping-pong scratch banks.
     #[inline]
     pub fn retained_bytes(&self) -> usize {
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        ))]
+        let shuf_cap = self.shuf.capacity();
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        )))]
+        let shuf_cap = 0;
         self.buf0
             .capacity()
             .saturating_add(self.buf1.capacity())
@@ -154,6 +252,7 @@ impl Decoder {
                     .capacity()
                     .saturating_mul(core::mem::size_of::<Op>()),
             )
+            .saturating_add(shuf_cap)
     }
 
     fn setup_for(&mut self, n: usize) -> CoreResult<usize> {
@@ -215,6 +314,67 @@ impl Decoder {
         }
         let nops = pl.nops;
         let ops = &self.ops[..nops];
+        let tier = {
+            #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                PivcoTier::detect()
+            }
+            #[cfg(not(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                *self.tier.get_or_insert_with(PivcoTier::detect)
+            }
+        };
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        ))]
+        let shuf_ref: Option<&MergeShuf> = {
+            let needs_shuf = {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                {
+                    matches!(tier, PivcoTier::Avx2(_))
+                }
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                {
+                    matches!(tier, PivcoTier::Neon(_))
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    matches!(tier, PivcoTier::Wasm128(_))
+                }
+            };
+            if needs_shuf {
+                let need_shuf = SHUF_BYTES + 64;
+                if self.shuf.len() < need_shuf {
+                    self.shuf
+                        .try_reserve_exact(need_shuf - self.shuf.len())
+                        .map_err(|_| Error::AllocationFailed)?;
+                    self.shuf.resize(need_shuf, 0);
+                    let off_s = self.shuf.as_ptr().align_offset(64).min(64);
+                    let raw_arr: &mut [u8; SHUF_BYTES] = (&mut self.shuf
+                        [off_s..off_s + SHUF_BYTES])
+                        .try_into()
+                        .unwrap();
+                    let tab: &mut MergeShuf = bytemuck::cast_mut(raw_arr);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                    super::simd_x86_avx2::init_merge_shuf(tab);
+                    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                    super::simd_neon::init_merge_shuf(tab);
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    super::simd_wasm::init_merge_shuf(tab);
+                }
+                let off_s = self.shuf.as_ptr().align_offset(64).min(64);
+                let raw_arr: &[u8; SHUF_BYTES] =
+                    self.shuf[off_s..off_s + SHUF_BYTES].try_into().unwrap();
+                Some(bytemuck::cast_ref(raw_arr))
+            } else {
+                None
+            }
+        };
         let off0 = self.buf0.as_ptr().align_offset(64).min(64);
         let off1 = self.buf1.as_ptr().align_offset(64).min(64);
         let mut bufs = ExecBufs {
@@ -224,8 +384,25 @@ impl Decoder {
             input: src,
             r2s: &t.r2s,
         };
-        let tier = *self.tier.get_or_insert_with(PivcoTier::detect);
-        tier.exec(ops, &mut bufs).map_err(|_| ERR_MERGE)
+        #[cfg(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        ))]
+        let res = tier.exec(ops, &mut bufs, shuf_ref);
+        #[cfg(not(all(
+            feature = "simd",
+            any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )
+        )))]
+        let res = tier.exec(ops, &mut bufs);
+        res.map_err(|_| ERR_MERGE)
     }
 }
 

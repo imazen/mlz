@@ -132,94 +132,42 @@ impl Tier {
         n: usize,
         st: &mut [usize; 4],
     ) {
+        if c.delta {
+            exec_portable(dst, lits, c, 0, n, [0; 4], st);
+            return;
+        }
         match self {
             #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             Tier::Avx512(tok) => {
-                use avx512::{ESC_BRANCH, ESC_NONE, ESC_WIDE, exec_v4x};
-                let many_esc = c.n_esc * 8 >= c.n_tok;
-                match (many_esc, c.n_esc == 0, c.delta) {
-                    (true, _, true) => exec_v4x::<true, false, ESC_WIDE>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (true, _, false) => exec_v4x::<false, false, ESC_WIDE>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (false, true, true) => exec_v4x::<true, false, ESC_NONE>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (false, true, false) => exec_v4x::<false, false, ESC_NONE>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (false, false, true) => exec_v4x::<true, false, ESC_BRANCH>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (false, false, false) => exec_v4x::<false, false, ESC_BRANCH>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
+                if c.n_esc * 8 >= c.n_tok {
+                    avx512::exec_v4x::<true>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, false, st,
+                    );
+                } else {
+                    avx512::exec_v4x::<false>(
+                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, false, st,
+                    );
                 }
             }
             #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-            Tier::Avx2(tok) => match (c.delta, c.n_esc == 0) {
-                (true, true) => avx2::exec_batch_avx2::<true, false, true>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-                (true, false) => avx2::exec_batch_avx2::<true, false, false>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-                (false, true) => avx2::exec_batch_avx2::<false, false, true>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-                (false, false) => avx2::exec_batch_avx2::<false, false, false>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-            },
+            Tier::Avx2(tok) => {
+                avx2::exec_batch_avx2(
+                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, false, st,
+                );
+            }
             #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
-            Tier::Neon(tok) => match (c.delta, c.n_esc == 0) {
-                (true, true) => neon::exec_batch_neon::<true, false, true>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-                (true, false) => neon::exec_batch_neon::<true, false, false>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-                (false, true) => neon::exec_batch_neon::<false, false, true>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-                (false, false) => neon::exec_batch_neon::<false, false, false>(
-                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                ),
-            },
+            Tier::Neon(tok) => {
+                neon::exec_batch_neon(
+                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, false, st,
+                );
+            }
             #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
             Tier::Wasm128(tok) => {
-                use wasm::{ESC_DIRECT, ESC_NONE, ESC_SWAR, exec_batch_wasm};
-                let esc_mode = if c.n_esc == 0 {
-                    ESC_NONE
-                } else if c.n_esc * 8 >= c.n_tok {
-                    ESC_DIRECT
-                } else {
-                    ESC_SWAR
-                };
-                match (c.delta, esc_mode) {
-                    (true, ESC_NONE) => exec_batch_wasm::<true, false, ESC_NONE>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (true, ESC_SWAR) => exec_batch_wasm::<true, false, ESC_SWAR>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (true, _) => exec_batch_wasm::<true, false, ESC_DIRECT>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (false, ESC_NONE) => exec_batch_wasm::<false, false, ESC_NONE>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (false, ESC_SWAR) => exec_batch_wasm::<false, false, ESC_SWAR>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                    (false, _) => exec_batch_wasm::<false, false, ESC_DIRECT>(
-                        tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, st,
-                    ),
-                }
+                wasm::exec_batch_wasm(
+                    tok, dst, lits, c.tok, c.ll, c.offc, c.raw, c.esc, n, 0, false, st,
+                );
             }
-            Tier::Portable => exec_go(dst, lits, c, n, st),
+            Tier::Portable => exec_portable(dst, lits, c, 0, n, [0; 4], st),
         }
     }
 
@@ -234,6 +182,10 @@ impl Tier {
         cur: [usize; 4],
         st: &mut [usize; 4],
     ) {
+        if c.delta {
+            exec_portable(dst, lits, c, k0, k, cur, st);
+            return;
+        }
         #[cfg(all(
             feature = "simd",
             any(
@@ -253,91 +205,35 @@ impl Tier {
         match self {
             #[cfg(all(feature = "avx512", target_arch = "x86_64", target_feature = "sse2"))]
             Tier::Avx512(tok) => {
-                use avx512::{ESC_BRANCH, ESC_NONE, ESC_WIDE, exec_v4x};
-                let many_esc = c.n_esc * 8 >= c.n_tok;
-                match (many_esc, c.n_esc == 0, c.delta) {
-                    (true, _, true) => exec_v4x::<true, true, ESC_WIDE>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (true, _, false) => exec_v4x::<false, true, ESC_WIDE>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (false, true, true) => exec_v4x::<true, true, ESC_NONE>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (false, true, false) => exec_v4x::<false, true, ESC_NONE>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (false, false, true) => exec_v4x::<true, true, ESC_BRANCH>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (false, false, false) => exec_v4x::<false, true, ESC_BRANCH>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
+                if c.n_esc * 8 >= c.n_tok {
+                    avx512::exec_v4x::<true>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, true, st,
+                    );
+                } else {
+                    avx512::exec_v4x::<false>(
+                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, true, st,
+                    );
                 }
             }
             #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-            Tier::Avx2(tok) => match (c.delta, c.n_esc == 0) {
-                (true, true) => avx2::exec_batch_avx2::<true, true, true>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-                (true, false) => avx2::exec_batch_avx2::<true, true, false>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-                (false, true) => avx2::exec_batch_avx2::<false, true, true>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-                (false, false) => avx2::exec_batch_avx2::<false, true, false>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-            },
+            Tier::Avx2(tok) => {
+                avx2::exec_batch_avx2(
+                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, true, st,
+                );
+            }
             #[cfg(all(feature = "simd", target_arch = "aarch64", target_endian = "little"))]
-            Tier::Neon(tok) => match (c.delta, c.n_esc == 0) {
-                (true, true) => neon::exec_batch_neon::<true, true, true>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-                (true, false) => neon::exec_batch_neon::<true, true, false>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-                (false, true) => neon::exec_batch_neon::<false, true, true>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-                (false, false) => neon::exec_batch_neon::<false, true, false>(
-                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                ),
-            },
+            Tier::Neon(tok) => {
+                neon::exec_batch_neon(
+                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, true, st,
+                );
+            }
             #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
             Tier::Wasm128(tok) => {
-                use wasm::{ESC_DIRECT, ESC_NONE, ESC_SWAR, exec_batch_wasm};
-                let esc_mode = if c.n_esc == 0 {
-                    ESC_NONE
-                } else if c.n_esc * 8 >= c.n_tok {
-                    ESC_DIRECT
-                } else {
-                    ESC_SWAR
-                };
-                match (c.delta, esc_mode) {
-                    (true, ESC_NONE) => exec_batch_wasm::<true, true, ESC_NONE>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (true, ESC_SWAR) => exec_batch_wasm::<true, true, ESC_SWAR>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (true, _) => exec_batch_wasm::<true, true, ESC_DIRECT>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (false, ESC_NONE) => exec_batch_wasm::<false, true, ESC_NONE>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (false, ESC_SWAR) => exec_batch_wasm::<false, true, ESC_SWAR>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                    (false, _) => exec_batch_wasm::<false, true, ESC_DIRECT>(
-                        tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, st,
-                    ),
-                }
+                wasm::exec_batch_wasm(
+                    tok, dst, lits, tok_s, ll_s, offc_s, c.raw, esc_s, n, pos, true, st,
+                );
             }
-            Tier::Portable => exec_flat_go(dst, lits, c, k0, k, cur, st),
+            Tier::Portable => exec_portable(dst, lits, c, k0, k, cur, st),
         }
     }
 }
@@ -602,61 +498,8 @@ fn delta_ref(lv: &mut [u8; 32], dst: &[u8], d: usize, r: usize) {
     }
 }
 
-fn exec_go(dst: &mut [u8], lits: &[u8], c: &Chunk<'_>, n: usize, st: &mut [usize; 4]) {
-    let (mut d, mut l, mut last) = (st[0], st[1], st[2]);
-    let (mut li, mut oi, mut gi, mut pos) = (0, 0, 0, 0);
-    for &t in &c.tok[..n] {
-        let lit = (usize::from(t) >> 1) & 1;
-        let nrep = (usize::from(t) & 1) ^ 1;
-        let mut ll = usize::from(c.ll[li]) & lit.wrapping_neg();
-        li += lit;
-        let ot = OFF_TAB[usize::from(c.offc[oi])];
-        oi += nrep;
-        let nb = (ot >> 24) as usize;
-        let o = (ot & 0xffffff) as usize + raw_bits(c.raw, pos, nb);
-        pos += nb & nrep.wrapping_neg();
-        let mut lv = load256(lits, l);
-        if c.delta {
-            delta_ref(&mut lv, dst, d, last.min(d));
-        }
-        store256(dst, d, lv);
-        if ll > MAX_LEN {
-            ll += usize::from(c.esc[gi]);
-            gi += 1;
-            for j in (32..ll).step_by(32) {
-                store256(dst, d + j, load256(lits, l + j));
-            }
-        }
-        d += ll;
-        l += ll;
-        if nrep != 0 {
-            last = o;
-        }
-        let r = last.min(d);
-        let mut ml = usize::from(t >> 2);
-        if ml > MAX_LEN {
-            ml += usize::from(c.esc[gi]);
-            gi += 1;
-            if r < MAX_LEN {
-                st[3] = 1;
-            }
-        }
-        if r < ml.min(MAX_LEN) {
-            for j in 0..ml {
-                dst[d + j] = dst[d - r + j];
-            }
-        } else {
-            for j in (0..ml.max(1)).step_by(32) {
-                store256(dst, d + j, load256(dst, d - r + j));
-            }
-        }
-        d += ml;
-    }
-    st[..3].copy_from_slice(&[d, l, last]);
-}
-
 #[allow(clippy::too_many_arguments)]
-fn exec_flat_go(
+fn exec_portable(
     dst: &mut [u8],
     lits: &[u8],
     c: &Chunk<'_>,
@@ -679,10 +522,12 @@ fn exec_flat_go(
         pos += nb & nrep.wrapping_neg();
         let mut lv = load256(lits, l);
         if c.delta {
-            let rf = load256(dst, d - last.max(MAX_LEN).min(d));
-            for (v, r) in lv.iter_mut().zip(rf) {
-                *v = v.wrapping_add(r);
-            }
+            let r = if c.flat {
+                last.max(MAX_LEN).min(d)
+            } else {
+                last.min(d)
+            };
+            delta_ref(&mut lv, dst, d, r);
         }
         store256(dst, d, lv);
         if ll > MAX_LEN {
@@ -698,13 +543,26 @@ fn exec_flat_go(
             last = o;
         }
         let mut ml = usize::from(t >> 2);
-        let r = last.max(ml.min(MAX_LEN)).min(d);
+        let r = if c.flat {
+            last.max(ml.min(MAX_LEN)).min(d)
+        } else {
+            last.min(d)
+        };
         if ml > MAX_LEN {
             ml += usize::from(c.esc[gi]);
             gi += 1;
+            if !c.flat && r < MAX_LEN {
+                st[3] = 1;
+            }
         }
-        for j in (0..ml.max(1)).step_by(32) {
-            store256(dst, d + j, load256(dst, d - r + j));
+        if !c.flat && r < ml.min(MAX_LEN) {
+            for j in 0..ml {
+                dst[d + j] = dst[d - r + j];
+            }
+        } else {
+            for j in (0..ml.max(1)).step_by(32) {
+                store256(dst, d + j, load256(dst, d - r + j));
+            }
         }
         d += ml;
     }

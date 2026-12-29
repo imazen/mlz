@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), outlined zero-panic
-// zero-call 8-op batched AArch64 NEON executor (`SLIDE = false` `base == 0` fixed windows +
-// `SLIDE = true` sliding windows with inline `vqtbl4q_u8` seam straddle), GPR-pipelined
-// `(lwn, swn)` expansion (zero `umov.b`, zero `bl` on hot paths), per-batch 40-byte `raw`
+// Modifications by Imazen: Pure safe-Rust (`#![forbid(unsafe_code)]`), compact non-delta
+// zero-panic zero-call 8-op batched AArch64 NEON executor (`SLIDE = false` `base == 0` fixed
+// windows + `SLIDE = true` sliding windows with inline `vqtbl4q_u8` seam straddle),
+// GPR-pipelined `(lwn, swn)` expansion (zero `umov.b`, zero `bl` on hot paths), SWAR
+// escape-free 8-op fast paths + compact 1-op inline escape loop, per-batch 40-byte `raw`
 // window, and 2x-unrolled NEON stream stats.
 
 use archmage::prelude::*;
@@ -31,7 +32,6 @@ use super::{MAX_LEN, OFF_TAB_NEON, PERM_TAB_NEON, cold_hint};
 // LLVM re-emitting bounds checks after simplifying `(dr + off) & DMASK -> dr + off`.
 const WIN32K: usize = 32768 + 320;
 const WIN64K: usize = 65536 + 320;
-const WIN256K: usize = 262_144 + 320;
 const WIN512K: usize = 524_288 + 320;
 const WIN1M: usize = 1_048_576 + 320;
 
@@ -216,18 +216,12 @@ fn ld32_far_inline<const WIN: usize>(
 
 /// Outlined zero-panic zero-call 8-op NEON loop (`SLIDE = false`: `base == 0`;
 /// `SLIDE = true`: sliding `base >= 32` with `>= WIN/2` in-window lookback and inline
-/// zero-call far-match history fallback).
+/// zero-call far-match history fallback). Uses an 8x-unrolled SWAR escape-free fast path
+/// and a compact inline 1-op escape loop (zero `bl` calls inside the hot loop).
 #[attune(neon, import_intrinsics)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_win_neon<
-    const DELTA: bool,
-    const FLAT: bool,
-    const NO_ESC: bool,
-    const SLIDE: bool,
-    const WIN: usize,
-    const DMASK: usize,
->(
+fn run_win_neon<const SLIDE: bool, const WIN: usize, const DMASK: usize>(
     t: NeonToken,
     dst: &mut [u8],
     lits: &[u8],
@@ -236,22 +230,17 @@ fn run_win_neon<
     offc: &[u8],
     raw: &[u8],
     esc: &[u8],
+    flat: bool,
     cur: &mut NeonCursors,
 ) {
     let min_dst = if SLIDE { WIN + 32 } else { WIN };
-    if dst.len() < min_dst
-        || tok.len() < 8
-        || ll.len() < 8
-        || offc.len() < 8
-        || raw.len() < 40
-        || (!NO_ESC && esc.is_empty())
-    {
+    if dst.len() < min_dst || tok.len() < 8 || ll.len() < 8 || offc.len() < 8 || raw.len() < 40 {
         return;
     }
     const { assert!(WIN >= DMASK + 1 + 320) };
     let half = (DMASK + 1) >> 1;
-    let d_lim_w = if NO_ESC { DMASK - 512 } else { DMASK - 4608 };
-    let l_lim_w = if NO_ESC { 0x7FFF - 256 } else { 0x7FFF - 2304 };
+    let d_lim_w = DMASK - 4608;
+    let l_lim_w = 0x7FFF - 2304;
     let max_base = dst.len() - WIN;
     let d_max_total = if SLIDE { max_base + d_lim_w } else { d_lim_w };
 
@@ -259,7 +248,8 @@ fn run_win_neon<
     let ll_lim = ll.len() - 8;
     let offc_lim = offc.len() - 8;
     let raw_lim40 = raw.len() - 40;
-    let esc_lim = if NO_ESC { 0 } else { esc.len() - 1 };
+    let esc_safe = if esc.is_empty() { &[0u8][..] } else { esc };
+    let esc_lim = esc_safe.len() - 1;
     let ones = core::hint::black_box(0x0101_0101_0101_0101u64);
     let z8 = vdup_n_u8(0);
 
@@ -377,7 +367,6 @@ fn run_win_neon<
                     $rw >>= $nb;
                 };
             }
-
             macro_rules! copy_far_esc {
                 ($sr_abs:expr, $ml:expr) => {{
                     let mut off = 32usize;
@@ -399,42 +388,13 @@ fn run_win_neon<
                     }
                 }};
             }
-
             macro_rules! run_op_z {
-                ($ml_expr:expr, $len_expr:expr, $sym_expr:expr, $raw_mode:tt) => {{
-                    let mut v = ld32_m!(l_win, lr, 0x7FFF);
-                    if DELTA {
-                        let r = if FLAT { last.max(MAX_LEN) } else { last };
-                        let rv = if r > dr {
-                            cold_hint();
-                            if !SLIDE {
-                                let rv0 = ld32_m!(d_win, 0, DMASK);
-                                if !FLAT && dr < MAX_LEN {
-                                    perm_m!(rv0, dr)
-                                } else {
-                                    rv0
-                                }
-                            } else {
-                                let sr_abs = (base + dr).saturating_sub(r);
-                                ld32_far_inline(t, hist, hist.len() - 32, d_win, sr_abs)
-                            }
-                        } else {
-                            let rv0 = ld32_m!(d_win, dr - r, DMASK);
-                            if !FLAT && r < MAX_LEN {
-                                cold_hint();
-                                perm_m!(rv0, r)
-                            } else {
-                                rv0
-                            }
-                        };
-                        v = uint8x16x2_t(vaddq_u8(v.0, rv.0), vaddq_u8(v.1, rv.1));
-                    }
-                    st32_m!(d_win, dr, DMASK, v);
-
+                ($no_esc_op:expr, $ml_expr:expr, $len_expr:expr, $sym_expr:expr, $raw_mode:tt) => {{
+                    st32_m!(d_win, dr, DMASK, ld32_m!(l_win, lr, 0x7FFF));
                     let mut len = $len_expr;
-                    if !NO_ESC && len >= 33 {
+                    if !$no_esc_op && len >= 33 {
                         cold_hint();
-                        let e = usize::from(esc[gi.min(esc_lim)]);
+                        let e = usize::from(esc_safe[gi.min(esc_lim)]);
                         gi += 1;
                         len = 33 + e;
                         st32_m!(d_win, dr + 32, DMASK, ld32_m!(l_win, lr + 32, 0x7FFF));
@@ -466,117 +426,25 @@ fn run_win_neon<
                     }
 
                     let mut ml = $ml_expr;
-                    if FLAT {
-                        if last > dr {
-                            cold_hint();
-                            if !SLIDE {
-                                let m = if NO_ESC { ml } else { ml.min(MAX_LEN) };
-                                let sr = dr - last.max(m).min(dr);
-                                st32_m!(d_win, dr, DMASK, ld32_m!(d_win, sr, DMASK));
-                                if !NO_ESC && ml >= 33 {
-                                    let e = usize::from(esc[gi.min(esc_lim)]);
-                                    gi += 1;
-                                    ml = 33 + e;
-                                    st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, sr + 32, DMASK));
-                                    st32_m!(d_win, dr + 64, DMASK, ld32_m!(d_win, sr + 64, DMASK));
-                                    let mut off = 96usize;
-                                    while off < ml {
-                                        st32_m!(
-                                            d_win,
-                                            dr + off,
-                                            DMASK,
-                                            ld32_m!(d_win, sr + off, DMASK)
-                                        );
-                                        st32_m!(
-                                            d_win,
-                                            dr + off + 32,
-                                            DMASK,
-                                            ld32_m!(d_win, sr + off + 32, DMASK)
-                                        );
-                                        off += 64;
-                                    }
-                                }
-                            } else {
-                                let sr_abs = (base + dr).saturating_sub(last);
-                                st32_m!(
-                                    d_win,
-                                    dr,
-                                    DMASK,
-                                    ld32_far_inline(t, hist, hist.len() - 32, d_win, sr_abs)
-                                );
-                                if !NO_ESC && ml >= 33 {
-                                    let e = usize::from(esc[gi.min(esc_lim)]);
-                                    gi += 1;
-                                    ml = 33 + e;
-                                    copy_far_esc!(sr_abs, ml);
-                                }
-                            }
-                        } else if last < ml {
-                            cold_hint();
-                            let m = if NO_ESC { ml } else { ml.min(MAX_LEN) };
-                            let sr = dr - last.max(m).min(dr);
-                            st32_m!(d_win, dr, DMASK, ld32_m!(d_win, sr, DMASK));
-                            if !NO_ESC && ml >= 33 {
-                                let e = usize::from(esc[gi.min(esc_lim)]);
-                                gi += 1;
-                                ml = 33 + e;
-                                st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, sr + 32, DMASK));
-                                st32_m!(d_win, dr + 64, DMASK, ld32_m!(d_win, sr + 64, DMASK));
-                                let mut off = 96usize;
-                                while off < ml {
-                                    st32_m!(
-                                        d_win,
-                                        dr + off,
-                                        DMASK,
-                                        ld32_m!(d_win, sr + off, DMASK)
-                                    );
-                                    st32_m!(
-                                        d_win,
-                                        dr + off + 32,
-                                        DMASK,
-                                        ld32_m!(d_win, sr + off + 32, DMASK)
-                                    );
-                                    off += 64;
-                                }
-                            }
-                        } else {
-                            let sr = dr - last;
-                            st32_m!(d_win, dr, DMASK, ld32_m!(d_win, sr, DMASK));
-                            if !NO_ESC && ml >= 33 {
-                                cold_hint();
-                                let e = usize::from(esc[gi.min(esc_lim)]);
-                                gi += 1;
-                                ml = 33 + e;
-                                st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, sr + 32, DMASK));
-                                st32_m!(d_win, dr + 64, DMASK, ld32_m!(d_win, sr + 64, DMASK));
-                                let mut off = 96usize;
-                                while off < ml {
-                                    st32_m!(
-                                        d_win,
-                                        dr + off,
-                                        DMASK,
-                                        ld32_m!(d_win, sr + off, DMASK)
-                                    );
-                                    st32_m!(
-                                        d_win,
-                                        dr + off + 32,
-                                        DMASK,
-                                        ld32_m!(d_win, sr + off + 32, DMASK)
-                                    );
-                                    off += 64;
-                                }
-                            }
-                        }
-                    } else if last > dr {
+                    if last > dr {
                         cold_hint();
                         if !SLIDE {
                             let mv = ld32_m!(d_win, 0, DMASK);
-                            st32_m!(d_win, dr, DMASK, if dr < ml { perm_m!(mv, dr) } else { mv });
-                            if !NO_ESC && ml >= 33 {
-                                if dr < MAX_LEN {
+                            st32_m!(
+                                d_win,
+                                dr,
+                                DMASK,
+                                if !flat && dr < ml {
+                                    perm_m!(mv, dr)
+                                } else {
+                                    mv
+                                }
+                            );
+                            if !$no_esc_op && ml >= 33 {
+                                if !flat && dr < MAX_LEN {
                                     cur.err = 1;
                                 }
-                                let e = usize::from(esc[gi.min(esc_lim)]);
+                                let e = usize::from(esc_safe[gi.min(esc_lim)]);
                                 gi += 1;
                                 ml = 33 + e;
                                 st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, 32, DMASK));
@@ -594,7 +462,6 @@ fn run_win_neon<
                                 }
                             }
                         } else {
-                            // SLIDE => base >= 32 => dr >= HALF >= 32_768 => last > 32_768 >> MAX_LEN!
                             let sr_abs = (base + dr).saturating_sub(last);
                             st32_m!(
                                 d_win,
@@ -602,8 +469,8 @@ fn run_win_neon<
                                 DMASK,
                                 ld32_far_inline(t, hist, hist.len() - 32, d_win, sr_abs)
                             );
-                            if !NO_ESC && ml >= 33 {
-                                let e = usize::from(esc[gi.min(esc_lim)]);
+                            if !$no_esc_op && ml >= 33 {
+                                let e = usize::from(esc_safe[gi.min(esc_lim)]);
                                 gi += 1;
                                 ml = 33 + e;
                                 copy_far_esc!(sr_abs, ml);
@@ -614,7 +481,11 @@ fn run_win_neon<
                         let mv = ld32_m!(d_win, sr, DMASK);
                         if last < ml {
                             cold_hint();
-                            if NO_ESC || last < MAX_LEN {
+                            if flat {
+                                let m = if $no_esc_op { ml } else { ml.min(MAX_LEN) };
+                                let sr_f = dr - last.max(m).min(dr);
+                                st32_m!(d_win, dr, DMASK, ld32_m!(d_win, sr_f, DMASK));
+                            } else if $no_esc_op || last < MAX_LEN {
                                 st32_m!(d_win, dr, DMASK, perm_m!(mv, last));
                             } else {
                                 st32_m!(d_win, dr, DMASK, mv);
@@ -622,24 +493,29 @@ fn run_win_neon<
                         } else {
                             st32_m!(d_win, dr, DMASK, mv);
                         }
-                        if !NO_ESC && ml >= 33 {
+                        if !$no_esc_op && ml >= 33 {
                             cold_hint();
-                            if last < MAX_LEN {
+                            if !flat && last < MAX_LEN {
                                 cur.err = 1;
                             }
-                            let e = usize::from(esc[gi.min(esc_lim)]);
+                            let sr_e = if flat {
+                                dr - last.max(MAX_LEN).min(dr)
+                            } else {
+                                sr
+                            };
+                            let e = usize::from(esc_safe[gi.min(esc_lim)]);
                             gi += 1;
                             ml = 33 + e;
-                            st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, sr + 32, DMASK));
-                            st32_m!(d_win, dr + 64, DMASK, ld32_m!(d_win, sr + 64, DMASK));
+                            st32_m!(d_win, dr + 32, DMASK, ld32_m!(d_win, sr_e + 32, DMASK));
+                            st32_m!(d_win, dr + 64, DMASK, ld32_m!(d_win, sr_e + 64, DMASK));
                             let mut off = 96usize;
                             while off < ml {
-                                st32_m!(d_win, dr + off, DMASK, ld32_m!(d_win, sr + off, DMASK));
+                                st32_m!(d_win, dr + off, DMASK, ld32_m!(d_win, sr_e + off, DMASK));
                                 st32_m!(
                                     d_win,
                                     dr + off + 32,
                                     DMASK,
-                                    ld32_m!(d_win, sr + off + 32, DMASK)
+                                    ld32_m!(d_win, sr_e + off + 32, DMASK)
                                 );
                                 off += 64;
                             }
@@ -648,25 +524,37 @@ fn run_win_neon<
                     dr += ml;
                 }};
             }
-
-            macro_rules! step_z {
-                ($k:literal, $rm:tt) => {
-                    run_op_z!(
-                        (((tw >> (8 * $k)) as u8) >> 2) as usize,
-                        ((lw >> (8 * $k)) as u8) as usize,
-                        ((sw >> (8 * $k)) as u8) as usize,
-                        $rm
-                    );
-                };
+            macro_rules! run8_z {
+                ($no_esc8:expr) => {{
+                    macro_rules! step_z {
+                        ($k:literal, $rm:tt) => {
+                            run_op_z!(
+                                $no_esc8,
+                                (((tw >> (8 * $k)) as u8) >> 2) as usize,
+                                ((lw >> (8 * $k)) as u8) as usize,
+                                ((sw >> (8 * $k)) as u8) as usize,
+                                $rm
+                            );
+                        };
+                    }
+                    step_z!(0, 1);
+                    step_z!(1, 0);
+                    step_z!(2, 2);
+                    step_z!(3, 0);
+                    step_z!(4, 2);
+                    step_z!(5, 0);
+                    step_z!(6, 2);
+                    step_z!(7, 0);
+                }};
             }
-            step_z!(0, 1);
-            step_z!(1, 0);
-            step_z!(2, 2);
-            step_z!(3, 0);
-            step_z!(4, 2);
-            step_z!(5, 0);
-            step_z!(6, 2);
-            step_z!(7, 0);
+
+            if (((tw & (tw << 5)) | lw.wrapping_add(0x5f5f_5f5f_5f5f_5f5f)) & 0x8080_8080_8080_8080)
+                == 0
+            {
+                run8_z!(true);
+            } else {
+                run8_z!(false);
+            }
 
             pos = pos_base + rpos;
 
@@ -696,7 +584,7 @@ fn run_win_neon<
 
 #[attune(wrap, import_intrinsics)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn exec_batch_neon<const DELTA: bool, const FLAT: bool, const NO_ESC: bool>(
+pub(super) fn exec_batch_neon(
     t: NeonToken,
     dst: &mut [u8],
     lits: &[u8],
@@ -707,6 +595,7 @@ pub(super) fn exec_batch_neon<const DELTA: bool, const FLAT: bool, const NO_ESC:
     esc: &[u8],
     n: usize,
     pos0: usize,
+    flat: bool,
     st: &mut [usize; 4],
 ) {
     if n == 0 || dst.len() < 64 || lits.len() < 64 || raw.len() < 8 {
@@ -726,39 +615,30 @@ pub(super) fn exec_batch_neon<const DELTA: bool, const FLAT: bool, const NO_ESC:
     };
 
     if dst.len() >= WIN1M {
-        run_win_neon::<DELTA, FLAT, NO_ESC, false, WIN1M, 0xFFFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
+        run_win_neon::<false, WIN1M, 0xFFFFF>(
+            t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur,
         );
         if cur.left >= 8 && dst.len() >= WIN1M + 32 {
-            run_win_neon::<DELTA, FLAT, NO_ESC, true, WIN1M, 0xFFFFF>(
-                t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
+            run_win_neon::<true, WIN1M, 0xFFFFF>(
+                t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur,
             );
         }
     } else if dst.len() >= WIN512K {
-        run_win_neon::<DELTA, FLAT, NO_ESC, false, WIN512K, 0x7FFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
+        run_win_neon::<false, WIN512K, 0x7FFFF>(
+            t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur,
         );
         if cur.left >= 8 && dst.len() >= WIN512K + 32 {
-            run_win_neon::<DELTA, FLAT, NO_ESC, true, WIN512K, 0x7FFFF>(
-                t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-            );
-        }
-    } else if dst.len() >= WIN256K {
-        run_win_neon::<DELTA, FLAT, NO_ESC, false, WIN256K, 0x3FFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
-        );
-        if cur.left >= 8 && dst.len() >= WIN256K + 32 {
-            run_win_neon::<DELTA, FLAT, NO_ESC, true, WIN256K, 0x3FFFF>(
-                t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
+            run_win_neon::<true, WIN512K, 0x7FFFF>(
+                t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur,
             );
         }
     } else if dst.len() >= WIN64K {
-        run_win_neon::<DELTA, FLAT, NO_ESC, false, WIN64K, 0xFFFF>(
-            t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
+        run_win_neon::<false, WIN64K, 0xFFFF>(
+            t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur,
         );
         if cur.left >= 8 && dst.len() >= WIN64K + 32 {
-            run_win_neon::<DELTA, FLAT, NO_ESC, true, WIN64K, 0xFFFF>(
-                t, dst, lits, tok, ll, offc, raw, esc, &mut cur,
+            run_win_neon::<true, WIN64K, 0xFFFF>(
+                t, dst, lits, tok, ll, offc, raw, esc, flat, &mut cur,
             );
         }
     }
@@ -780,7 +660,6 @@ pub(super) fn exec_batch_neon<const DELTA: bool, const FLAT: bool, const NO_ESC:
         let ll_lim = ll.len() - 8;
         let offc_lim = offc.len() - 8;
         let raw_lim = raw.len() - 8;
-        let esc_lim = esc.len().saturating_sub(1);
         let ones = core::hint::black_box(0x0101_0101_0101_0101u64);
         let z8 = vdup_n_u8(0);
 
@@ -839,42 +718,17 @@ pub(super) fn exec_batch_neon<const DELTA: bool, const FLAT: bool, const NO_ESC:
             ti += batch;
             left -= batch;
             for _ in 0..batch {
-                let mut v = ld32_c!(lits, l_lim, l_at);
-                if DELTA {
-                    let r = if FLAT {
-                        last.max(MAX_LEN).min(d)
-                    } else {
-                        last.min(d)
-                    };
-                    let rv = ld32_c!(dst, d_lim, d - r);
-                    let rv = if !FLAT && r < MAX_LEN {
-                        cold_hint();
-                        perm_c!(rv, r)
-                    } else {
-                        rv
-                    };
-                    v = uint8x16x2_t(vaddq_u8(v.0, rv.0), vaddq_u8(v.1, rv.1));
-                }
-                st32_c!(dst, d_lim, d, v);
-
+                st32_c!(dst, d_lim, d, ld32_c!(lits, l_lim, l_at));
                 let mut len = (lw as u8) as usize;
-                if !NO_ESC && len >= 33 {
+                if len >= 33 {
                     cold_hint();
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc.get(gi).copied().unwrap_or(0));
                     gi += 1;
                     len = 33 + e;
-                    st32_c!(dst, d_lim, d + 32, ld32_c!(lits, l_lim, l_at + 32));
-                    st32_c!(dst, d_lim, d + 64, ld32_c!(lits, l_lim, l_at + 64));
-                    let mut off = 96usize;
+                    let mut off = 32usize;
                     while off < len {
                         st32_c!(dst, d_lim, d + off, ld32_c!(lits, l_lim, l_at + off));
-                        st32_c!(
-                            dst,
-                            d_lim,
-                            d + off + 32,
-                            ld32_c!(lits, l_lim, l_at + off + 32)
-                        );
-                        off += 64;
+                        off += 32;
                     }
                 }
                 d += len;
@@ -891,41 +745,32 @@ pub(super) fn exec_batch_neon<const DELTA: bool, const FLAT: bool, const NO_ESC:
                 }
 
                 let mut ml = ((tw as u8) >> 2) as usize;
-                let r = if FLAT {
-                    let m = if NO_ESC { ml } else { ml.min(MAX_LEN) };
-                    last.max(m).min(d)
+                let r = if flat {
+                    last.max(ml.min(MAX_LEN)).min(d)
                 } else {
                     last.min(d)
                 };
                 let src = d - r;
                 let mv = ld32_c!(dst, d_lim, src);
-                let mv = if !FLAT && (NO_ESC && r < ml || !NO_ESC && r < ml.min(MAX_LEN)) {
+                let mv = if !flat && r < ml.min(MAX_LEN) {
                     cold_hint();
                     perm_c!(mv, r)
                 } else {
                     mv
                 };
                 st32_c!(dst, d_lim, d, mv);
-                if !NO_ESC && ml >= 33 {
+                if ml >= 33 {
                     cold_hint();
-                    if !FLAT && r < MAX_LEN {
+                    if !flat && r < MAX_LEN {
                         cur.err = 1;
                     }
-                    let e = usize::from(esc[gi.min(esc_lim)]);
+                    let e = usize::from(esc.get(gi).copied().unwrap_or(0));
                     gi += 1;
                     ml = 33 + e;
-                    st32_c!(dst, d_lim, d + 32, ld32_c!(dst, d_lim, src + 32));
-                    st32_c!(dst, d_lim, d + 64, ld32_c!(dst, d_lim, src + 64));
-                    let mut off = 96usize;
+                    let mut off = 32usize;
                     while off < ml {
                         st32_c!(dst, d_lim, d + off, ld32_c!(dst, d_lim, src + off));
-                        st32_c!(
-                            dst,
-                            d_lim,
-                            d + off + 32,
-                            ld32_c!(dst, d_lim, src + off + 32)
-                        );
-                        off += 64;
+                        off += 32;
                     }
                 }
                 d += ml;
