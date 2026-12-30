@@ -971,6 +971,9 @@ impl StreamConfig {
         if self.padding == 0 || self.padding > MAX_STREAM_PADDING {
             return Err(Error::InvalidConfig("stream padding must be in 1..=4 MiB"));
         }
+        if !self.uncompressed_only {
+            self.level.check_enabled()?;
+        }
         Ok(())
     }
 }
@@ -995,6 +998,9 @@ impl core::fmt::Debug for StreamEncoder {
 #[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
 impl StreamEncoder {
     /// Creates a new stream encoder with `config`.
+    ///
+    /// Prefer [`StreamEncoder::try_new`] to validate `config` and check that `config.level()` is
+    /// enabled in this build at construction time.
     pub fn new(config: StreamConfig) -> Self {
         #[cfg(feature = "encode-simd")]
         let block_encoder = BlockEncoder::new(config.level).with_simd_options(config.simd_options);
@@ -1005,6 +1011,13 @@ impl StreamEncoder {
             block_encoder,
             block_buf: Vec::new(),
         }
+    }
+
+    /// Creates a new stream encoder with `config`, validating `block_size`, `padding`, and that
+    /// `config.level()` is enabled in this build up front.
+    pub fn try_new(config: StreamConfig) -> Result<Self> {
+        config.validate().map_err(|e| at!(e))?;
+        Ok(Self::new(config))
     }
 
     /// Returns the active [`StreamConfig`].

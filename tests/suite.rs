@@ -26,6 +26,9 @@ mod dos;
 #[cfg(feature = "ext-transforms")]
 #[path = "suite/ext.rs"]
 mod ext;
+#[cfg(all(feature = "decode-pivco", feature = "encode-pivco"))]
+#[path = "suite/pivco_framed.rs"]
+mod pivco_framed;
 #[cfg(all(feature = "ext-rans-decode", feature = "ext-rans-encode"))]
 #[path = "suite/rans.rs"]
 mod rans;
@@ -133,6 +136,106 @@ fn core_only_rans_decode_smoke() {
     assert_eq!(o1.input_consumed(), framed.len());
     assert_eq!(o1.output_written(), 16);
     assert_eq!(dst1, [b'Q'; 16]);
+}
+
+#[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
+#[test]
+fn level_feature_gate_checks_match_build() {
+    use mlz::{BlockEncoder, Error, Level};
+
+    // Compile-time const evaluation check for Level::Uncompressed (always enabled under any encoder).
+    const {
+        assert!(Level::Uncompressed.is_enabled());
+    }
+
+    let expected = [
+        (
+            Level::SuperFast,
+            cfg!(feature = "encode-classic"),
+            Some("encode-classic"),
+        ),
+        (Level::Uncompressed, true, None),
+        (
+            Level::Fastest,
+            cfg!(feature = "encode-classic"),
+            Some("encode-classic"),
+        ),
+        (
+            Level::Balanced,
+            cfg!(feature = "encode-classic"),
+            Some("encode-classic"),
+        ),
+        (
+            Level::Smallest,
+            cfg!(feature = "encode-classic"),
+            Some("encode-classic"),
+        ),
+        (
+            Level::SuperFastSimd,
+            cfg!(feature = "encode-simd"),
+            Some("encode-simd"),
+        ),
+        (
+            Level::FastestSimd,
+            cfg!(feature = "encode-simd"),
+            Some("encode-simd"),
+        ),
+        (
+            Level::BalancedSimd,
+            cfg!(feature = "encode-simd"),
+            Some("encode-simd"),
+        ),
+        (
+            Level::SmallestSimd,
+            cfg!(feature = "encode-simd"),
+            Some("encode-simd"),
+        ),
+        (
+            Level::Ultra,
+            cfg!(feature = "encode-ultra"),
+            Some("encode-ultra"),
+        ),
+        (
+            Level::UltraSimd,
+            cfg!(feature = "encode-ultra"),
+            Some("encode-ultra"),
+        ),
+    ];
+
+    let mut reuse = BlockEncoder::try_new(Level::Uncompressed).unwrap();
+    for (lvl, enabled, feat) in expected {
+        assert_eq!(lvl.is_enabled(), enabled, "is_enabled mismatch for {lvl:?}");
+        assert_eq!(
+            lvl.required_feature(),
+            feat,
+            "required_feature mismatch for {lvl:?}"
+        );
+        match BlockEncoder::try_new(lvl) {
+            Ok(enc) => {
+                assert!(enabled, "try_new succeeded for disabled {lvl:?}");
+                assert_eq!(enc.level(), lvl);
+                reuse.try_set_level(lvl).unwrap();
+                assert_eq!(reuse.level(), lvl);
+            }
+            Err(e) => {
+                assert!(!enabled, "try_new failed for enabled {lvl:?}: {e}");
+                assert!(matches!(e.error(), Error::UnsupportedFeature(_)));
+                let err2 = reuse.try_set_level(lvl).unwrap_err();
+                assert!(matches!(err2.error(), Error::UnsupportedFeature(_)));
+            }
+        }
+        #[cfg(feature = "stream")]
+        {
+            let cfg = mlz::StreamConfig::new().with_level(lvl);
+            match mlz::StreamEncoder::try_new(cfg) {
+                Ok(_) => assert!(enabled, "StreamEncoder::try_new ok for disabled {lvl:?}"),
+                Err(e) => {
+                    assert!(!enabled, "StreamEncoder::try_new failed for {lvl:?}: {e}");
+                    assert!(matches!(e.error(), Error::UnsupportedFeature(_)));
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic PRNG for reproducible test corpora.

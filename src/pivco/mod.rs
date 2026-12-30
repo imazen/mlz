@@ -18,15 +18,21 @@
 
 //! Pure safe-Rust PivCo ("pivoted coding") Huffman block codec.
 //!
-//! Wire-exact with MinIO's `minlz::pivco` PH block format (derived from Marcin Zukowski's
-//! PivCo-Huffman). Can be used standalone (e.g., for compact WASM float-exponent decoders
-//! with `default-features = false, features = ["decode-pivco", "simd"]`) or internally by
-//! MinLZ v1.1 SIMD blocks.
+//! - **Standard wire-exact PH blocks** ([`Table`], `Decoder`, `Encoder`, `build_lengths`,
+//!   `Shaper`): wire-exact with MinIO's `minlz::pivco` PH block format (`1..=65,535` bytes per
+//!   block, derived from Marcin Zukowski's PivCo-Huffman).
+//! - **Framed multi-chunk helper** ([`FramedHeader`], [`parse_framed_header`], `FramedDecoder`,
+//!   `FramedEncoder`, `FramedConfig`, `compress_framed`, `decompress_framed`): lightweight
+//!   Imazen versioned container (`[b'P', 0x01]`) wrapping standard PivCo PH blocks for
+//!   arbitrary-length byte planes with `65,535`-byte chunking, optional [`Shaper`], cross-chunk
+//!   table reuse, single-symbol RLE, raw bypass on incompressible chunks, and [`Limits`](crate::Limits)
+//!   compression-bomb protection.
 
 #[cfg(feature = "decode-pivco")]
 mod decode;
 #[cfg(feature = "encode-pivco")]
 mod encode;
+mod framed;
 #[cfg(feature = "encode-pivco")]
 mod huffman;
 #[cfg(feature = "encode-pivco")]
@@ -95,6 +101,13 @@ mod table;
 pub use decode::Decoder;
 #[cfg(feature = "encode-pivco")]
 pub use encode::Encoder;
+pub use framed::{
+    DEFAULT_FRAMED_CHUNK_SIZE, FramedHeader, max_framed_encoded_len, parse_framed_header,
+};
+#[cfg(feature = "encode-pivco")]
+pub use framed::{FramedConfig, FramedEncoder, compress_framed};
+#[cfg(feature = "decode-pivco")]
+pub use framed::{FramedDecoder, decompress_framed};
 #[cfg(feature = "encode-pivco")]
 pub use huffman::build_lengths;
 #[cfg(feature = "encode-pivco")]

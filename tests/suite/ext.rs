@@ -16,16 +16,18 @@
 
 use crate::Rng;
 use mlz::ext::transforms::{
-    self, BytePlaneOrder, block_transpose, block_untranspose, bss2_decode, bss2_encode,
-    bss4_decode, bss4_encode, bss8_decode, bss8_encode, byte_shuffle, byte_unshuffle,
-    delta_decode_u8, delta_decode_u16, delta_decode_u32, delta_decode_u64, delta_encode_u8,
-    delta_encode_u16, delta_encode_u32, delta_encode_u64, float_total_order_f32_decode,
-    float_total_order_f32_encode, float_total_order_f64_decode, float_total_order_f64_encode,
-    narrow_u16_to_u8, narrow_u32_to_u8, narrow_u32_to_u16, narrow_u64_to_u8, narrow_u64_to_u16,
-    narrow_u64_to_u32, widen_u8_to_u16, widen_u8_to_u32, widen_u8_to_u64, widen_u16_to_u32,
-    widen_u16_to_u64, widen_u32_to_u64, zigzag_decode_i8, zigzag_decode_i16, zigzag_decode_i32,
-    zigzag_decode_i64, zigzag_encode_i8, zigzag_encode_i16, zigzag_encode_i32, zigzag_encode_i64,
-    zjoin_bf16, zjoin_f16, zjoin_f32, zsplit_bf16, zsplit_f16, zsplit_f32,
+    self, BytePlaneOrder, block_transpose, block_untranspose, bss2_decode, bss2_decode_planes,
+    bss2_encode, bss2_encode_planes, bss4_decode, bss4_decode_planes, bss4_encode,
+    bss4_encode_planes, bss8_decode, bss8_decode_planes, bss8_encode, bss8_encode_planes,
+    byte_shuffle, byte_unshuffle, delta_decode_u8, delta_decode_u16, delta_decode_u32,
+    delta_decode_u64, delta_encode_u8, delta_encode_u16, delta_encode_u32, delta_encode_u64,
+    float_total_order_f32_decode, float_total_order_f32_encode, float_total_order_f64_decode,
+    float_total_order_f64_encode, narrow_u16_to_u8, narrow_u32_to_u8, narrow_u32_to_u16,
+    narrow_u64_to_u8, narrow_u64_to_u16, narrow_u64_to_u32, widen_u8_to_u16, widen_u8_to_u32,
+    widen_u8_to_u64, widen_u16_to_u32, widen_u16_to_u64, widen_u32_to_u64, zigzag_decode_i8,
+    zigzag_decode_i16, zigzag_decode_i32, zigzag_decode_i64, zigzag_encode_i8, zigzag_encode_i16,
+    zigzag_encode_i32, zigzag_encode_i64, zjoin_bf16, zjoin_f16, zjoin_f32, zsplit_bf16,
+    zsplit_f16, zsplit_f32,
 };
 
 #[test]
@@ -268,4 +270,147 @@ fn transforms_exhaustive_and_simd_sizes() {
     assert!(narrow_u64_to_u32(&buf[..7], &mut n32_2).is_err());
     assert!(widen_u16_to_u64(&buf[..3], &mut w64).is_err());
     assert!(widen_u32_to_u64(&buf[..5], &mut w64).is_err());
+}
+
+#[test]
+fn bss_separate_planes_parity_and_errors() {
+    let mut rng = Rng::new(0xB550_2480);
+
+    for &elems in &[
+        0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 64, 127, 128, 131, 1024, 4099,
+    ] {
+        for order in [BytePlaneOrder::LsbFirst, BytePlaneOrder::MsbFirst] {
+            // bss2_planes
+            let mut src2 = vec![0u8; elems * 2];
+            rng.fill_random(&mut src2);
+            let mut contig2 = vec![0u8; src2.len()];
+            bss2_encode(&src2, &mut contig2, order).unwrap();
+            let (mut p0, mut p1) = (vec![0u8; elems], vec![0u8; elems]);
+            bss2_encode_planes(&src2, [&mut p0, &mut p1], order).unwrap();
+            assert_eq!(&p0[..], &contig2[..elems], "bss2 p0 elems={elems}");
+            assert_eq!(&p1[..], &contig2[elems..], "bss2 p1 elems={elems}");
+            let mut back2 = vec![0u8; src2.len()];
+            bss2_decode_planes([&p0, &p1], &mut back2, order).unwrap();
+            assert_eq!(back2, src2, "bss2 decode elems={elems} order={order:?}");
+
+            // bss4_planes
+            let mut src4 = vec![0u8; elems * 4];
+            rng.fill_random(&mut src4);
+            let mut contig4 = vec![0u8; src4.len()];
+            bss4_encode(&src4, &mut contig4, order).unwrap();
+            let mut pl4: [Vec<u8>; 4] = core::array::from_fn(|_| vec![0u8; elems]);
+            {
+                let [a, b, c, d] = &mut pl4;
+                bss4_encode_planes(&src4, [a, b, c, d], order).unwrap();
+            }
+            for (k, pl) in pl4.iter().enumerate() {
+                assert_eq!(
+                    &pl[..],
+                    &contig4[k * elems..(k + 1) * elems],
+                    "bss4 p{k} elems={elems}"
+                );
+            }
+            let mut back4 = vec![0u8; src4.len()];
+            let refs4: [&[u8]; 4] = core::array::from_fn(|k| pl4[k].as_slice());
+            bss4_decode_planes(refs4, &mut back4, order).unwrap();
+            assert_eq!(back4, src4, "bss4 decode elems={elems} order={order:?}");
+
+            // bss8_planes
+            let mut src8 = vec![0u8; elems * 8];
+            rng.fill_random(&mut src8);
+            let mut contig8 = vec![0u8; src8.len()];
+            bss8_encode(&src8, &mut contig8, order).unwrap();
+            let mut pl8: [Vec<u8>; 8] = core::array::from_fn(|_| vec![0u8; elems]);
+            {
+                let [a, b, c, d, e, f, g, h] = &mut pl8;
+                bss8_encode_planes(&src8, [a, b, c, d, e, f, g, h], order).unwrap();
+            }
+            for (k, pl) in pl8.iter().enumerate() {
+                assert_eq!(
+                    &pl[..],
+                    &contig8[k * elems..(k + 1) * elems],
+                    "bss8 p{k} elems={elems}"
+                );
+            }
+            let mut back8 = vec![0u8; src8.len()];
+            let refs8: [&[u8]; 8] = core::array::from_fn(|k| pl8[k].as_slice());
+            bss8_decode_planes(refs8, &mut back8, order).unwrap();
+            assert_eq!(back8, src8, "bss8 decode elems={elems} order={order:?}");
+        }
+    }
+
+    // Error handling: non-multiple src, mismatched plane lengths, wrong dst len
+    let mut a = [0u8; 4];
+    let mut b = [0u8; 3];
+    let mut dst = [0u8; 7];
+    assert!(matches!(
+        bss2_encode_planes(
+            &[0u8; 3],
+            [&mut a[..1], &mut b[..1]],
+            BytePlaneOrder::LsbFirst
+        ),
+        Err(mlz::Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        bss2_encode_planes(&[0u8; 8], [&mut a, &mut b], BytePlaneOrder::LsbFirst),
+        Err(mlz::Error::InsufficientSpace {
+            needed: 4,
+            available: 3
+        })
+    ));
+    assert!(matches!(
+        bss2_encode_planes(&[0u8; 6], [&mut a, &mut b], BytePlaneOrder::LsbFirst),
+        Err(mlz::Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        bss2_decode_planes([&a, &b], &mut dst, BytePlaneOrder::LsbFirst),
+        Err(mlz::Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        bss2_decode_planes([&a, &a], &mut dst, BytePlaneOrder::LsbFirst),
+        Err(mlz::Error::InsufficientSpace {
+            needed: 8,
+            available: 7
+        })
+    ));
+    assert!(matches!(
+        bss4_encode_planes(
+            &[0u8; 5],
+            [&mut [0u8; 1], &mut [0u8; 1], &mut [0u8; 1], &mut [0u8; 1]],
+            BytePlaneOrder::MsbFirst
+        ),
+        Err(mlz::Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        bss4_decode_planes([&a, &a, &a, &b], &mut [0u8; 16], BytePlaneOrder::MsbFirst),
+        Err(mlz::Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        bss8_encode_planes(
+            &[0u8; 9],
+            [
+                &mut [0u8; 1],
+                &mut [0u8; 1],
+                &mut [0u8; 1],
+                &mut [0u8; 1],
+                &mut [0u8; 1],
+                &mut [0u8; 1],
+                &mut [0u8; 1],
+                &mut [0u8; 1],
+            ],
+            BytePlaneOrder::LsbFirst
+        ),
+        Err(mlz::Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        bss8_decode_planes(
+            [&a, &a, &a, &a, &a, &a, &a, &a],
+            &mut [0u8; 31],
+            BytePlaneOrder::LsbFirst
+        ),
+        Err(mlz::Error::InsufficientSpace {
+            needed: 32,
+            available: 31
+        })
+    ));
 }

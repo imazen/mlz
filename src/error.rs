@@ -15,6 +15,11 @@
 //! Error types, DoS/resource limits, and MinLZ block header inspection.
 //!
 //! Everything in this module works in `core`-only `no_std` builds with zero heap allocation.
+//!
+//! `core`-only APIs return [`CoreResult<T>`] (`Result<T, Error>`), while `alloc`-backed APIs
+//! return `Result<T>` (`Result<T, whereat::At<Error>>`). Because [`Error`] is [`Copy`], callers
+//! with their own error enum can unwrap the bare error with `*e.error()` (e.g.,
+//! `.map_err(|e| my_err(*e.error()))`) whenever the `whereat` location trace is not needed.
 
 use core::fmt;
 

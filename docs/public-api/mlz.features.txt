@@ -12,7 +12,7 @@
 #   pub modules                                 3
 #   pub types (struct/enum/trait/alias)         5
 #   pub consts/statics                         22
-#   free functions                             56
+#   free functions                             62
 #   inherent methods                            9
 #   enum variants                               2
 #   trait roster entries (type × trait)        34
@@ -21,9 +21,9 @@
 #
 # per-module pub lines:
 #   (root)                           18
-#   ext                              79
+#   ext                              85
 
-## items (97 lines)
+## items (103 lines)
 
 pub mod ext
 pub mod ext::rans
@@ -73,11 +73,17 @@ pub ext::transforms::BytePlaneOrder::MsbFirst
 pub fn ext::transforms::block_transpose(&[u8], &mut [u8], usize) -> error::CoreResult<()>
 pub fn ext::transforms::block_untranspose(&[u8], &mut [u8], usize) -> error::CoreResult<()>
 pub fn ext::transforms::bss2_decode(&[u8], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
+pub fn ext::transforms::bss2_decode_planes([&[u8]; 2], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::bss2_encode(&[u8], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
+pub fn ext::transforms::bss2_encode_planes(&[u8], [&mut [u8]; 2], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::bss4_decode(&[u8], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
+pub fn ext::transforms::bss4_decode_planes([&[u8]; 4], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::bss4_encode(&[u8], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
+pub fn ext::transforms::bss4_encode_planes(&[u8], [&mut [u8]; 4], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::bss8_decode(&[u8], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
+pub fn ext::transforms::bss8_decode_planes([&[u8]; 8], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::bss8_encode(&[u8], &mut [u8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
+pub fn ext::transforms::bss8_encode_planes(&[u8], [&mut [u8]; 8], ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::byte_shuffle(&[u8], &mut [u8], usize, ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::byte_unshuffle(&[u8], &mut [u8], usize, ext::transforms::BytePlaneOrder) -> error::CoreResult<()>
 pub fn ext::transforms::delta_decode_u16(&[u8], &mut [u8]) -> error::CoreResult<()>

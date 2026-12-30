@@ -55,34 +55,59 @@ use crate::error::{CoreResult, Error, MAX_BLOCK_SIZE, Result, max_encoded_block_
 /// Compression level selecting Classic vs SIMD block encoding and speed/ratio trade-off.
 ///
 /// Covers all upstream MinLZ v1.1 / Go `v1.3.3` compression levels (`-1..=9`). All variants are
-/// always nameable regardless of which `encode-*` features are enabled; selecting a level whose
-/// feature is disabled returns [`Error::UnsupportedFeature`] cleanly.
+/// always nameable regardless of which `encode-*` Cargo features are enabled so downstream crates
+/// do not break under feature unification.
+///
+/// Use [`Level::is_enabled`] (including in a `const { assert!(Level::Ultra.is_enabled()); }`
+/// compile-time check), [`Level::required_feature`], or [`BlockEncoder::try_new`] to verify at
+/// compile or construction time that the Cargo feature required by a level is enabled rather than
+/// discovering [`Error::UnsupportedFeature`] during encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Level {
-    /// Classic MinLZ block, upstream `LevelSuperFast` (-1). Requires `encode-classic`.
+    /// Classic MinLZ block, upstream `LevelSuperFast` (-1).
+    ///
+    /// **Requires feature:** `encode-classic` (included in `encode` and default features).
     SuperFast,
     /// Uncompressed literal block / `0x01` stream chunk, upstream `LevelUncompressed` (0).
+    ///
+    /// **Requires feature:** any encoder feature (`encode-classic` or `encode-simd`).
     Uncompressed,
-    /// Classic MinLZ block, upstream `LevelFastest` (1). Requires `encode-classic`.
+    /// Classic MinLZ block, upstream `LevelFastest` (1).
+    ///
+    /// **Requires feature:** `encode-classic` (included in `encode` and default features).
     Fastest,
-    /// Classic MinLZ block, upstream `LevelBalanced` (2). Requires `encode-classic`.
+    /// Classic MinLZ block, upstream `LevelBalanced` (2).
+    ///
+    /// **Requires feature:** `encode-classic` (included in `encode` and default features).
     Balanced,
-    /// Classic MinLZ block, upstream `LevelSmallest` (3). Requires `encode-classic`.
+    /// Classic MinLZ block, upstream `LevelSmallest` (3).
+    ///
+    /// **Requires feature:** `encode-classic` (included in `encode` and default features).
     Smallest,
-    /// SIMD MinLZ v1.1 block, upstream `LevelSuperFastSIMD` (4). Requires `encode-simd`.
+    /// SIMD MinLZ v1.1 block, upstream `LevelSuperFastSIMD` (4).
+    ///
+    /// **Requires feature:** `encode-simd` (included in `encode` and default features).
     SuperFastSimd,
-    /// SIMD MinLZ v1.1 block, upstream `LevelFastestSIMD` (5). Requires `encode-simd`.
+    /// SIMD MinLZ v1.1 block, upstream `LevelFastestSIMD` (5).
+    ///
+    /// **Requires feature:** `encode-simd` (included in `encode` and default features).
     FastestSimd,
-    /// SIMD MinLZ v1.1 block, upstream `LevelBalancedSIMD` (6). Requires `encode-simd`.
+    /// SIMD MinLZ v1.1 block, upstream `LevelBalancedSIMD` (6).
+    ///
+    /// **Requires feature:** `encode-simd` (included in `encode` and default features).
     BalancedSimd,
-    /// SIMD MinLZ v1.1 block, upstream `LevelSmallestSIMD` (7). Requires `encode-simd`.
+    /// SIMD MinLZ v1.1 block, upstream `LevelSmallestSIMD` (7).
+    ///
+    /// **Requires feature:** `encode-simd` (included in `encode` and default features).
     SmallestSimd,
     /// Optimal binary-tree + DP Classic MinLZ block, upstream `LevelUltra` (8).
-    /// Requires `encode-ultra`.
+    ///
+    /// **Requires feature:** `encode-ultra` (included in `encode` and default features).
     Ultra,
     /// Optimal binary-tree + DP SIMD MinLZ v1.1 block, upstream `LevelUltraSIMD` (9).
-    /// Requires `encode-ultra`.
+    ///
+    /// **Requires feature:** `encode-ultra` (included in `encode` and default features).
     UltraSimd,
 }
 
@@ -151,6 +176,65 @@ impl Level {
                 | Self::SmallestSimd
                 | Self::UltraSimd
         )
+    }
+
+    /// Returns the Cargo feature name required to encode at this level, or `None` for
+    /// [`Level::Uncompressed`] (available under any encoder feature).
+    #[inline]
+    pub const fn required_feature(self) -> Option<&'static str> {
+        match self {
+            Self::Uncompressed => None,
+            Self::SuperFast | Self::Fastest | Self::Balanced | Self::Smallest => {
+                Some("encode-classic")
+            }
+            Self::SuperFastSimd | Self::FastestSimd | Self::BalancedSimd | Self::SmallestSimd => {
+                Some("encode-simd")
+            }
+            Self::Ultra | Self::UltraSimd => Some("encode-ultra"),
+        }
+    }
+
+    /// Returns `true` if the Cargo feature required to encode at this level is enabled in the
+    /// current build.
+    ///
+    /// Because this is a `const fn`, callers can enforce feature availability at **compile time**:
+    ///
+    /// ```
+    /// # #[cfg(feature = "encode-ultra")]
+    /// const { assert!(mlz::Level::Ultra.is_enabled(), "enable mlz/encode-ultra"); }
+    /// ```
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        match self {
+            Self::Uncompressed => true,
+            Self::SuperFast | Self::Fastest | Self::Balanced | Self::Smallest => {
+                cfg!(feature = "encode-classic")
+            }
+            Self::SuperFastSimd | Self::FastestSimd | Self::BalancedSimd | Self::SmallestSimd => {
+                cfg!(feature = "encode-simd")
+            }
+            Self::Ultra | Self::UltraSimd => cfg!(feature = "encode-ultra"),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn check_enabled(self) -> CoreResult<()> {
+        if self.is_enabled() {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedFeature(match self {
+                Self::SuperFast | Self::Fastest | Self::Balanced | Self::Smallest => {
+                    "enable `encode-classic` for Classic compression levels"
+                }
+                Self::SuperFastSimd
+                | Self::FastestSimd
+                | Self::BalancedSimd
+                | Self::SmallestSimd => "enable `encode-simd` for SIMD compression levels",
+                Self::Ultra => "enable `encode-ultra` for Level::Ultra",
+                Self::UltraSimd => "enable `encode-ultra` for Level::UltraSimd",
+                Self::Uncompressed => "unreachable",
+            }))
+        }
     }
 }
 
@@ -497,6 +581,10 @@ impl core::fmt::Debug for BlockEncoder {
 
 impl BlockEncoder {
     /// Creates a reusable block encoder configured for `level` without allocating.
+    ///
+    /// Note that `new` is infallible and defers checking whether `level`'s Cargo feature is
+    /// enabled until encoding. Prefer [`BlockEncoder::try_new`] (or a compile-time
+    /// `const { assert!(level.is_enabled()); }`) to catch missing `encode-*` features up front.
     #[inline]
     pub const fn new(level: Level) -> Self {
         Self {
@@ -508,6 +596,14 @@ impl BlockEncoder {
             simd_options: SimdOptions::new(),
             out_scratch: Vec::new(),
         }
+    }
+
+    /// Creates a reusable block encoder configured for `level` without allocating, returning
+    /// [`Error::UnsupportedFeature`] immediately if `level`'s required Cargo feature is disabled.
+    #[inline]
+    pub fn try_new(level: Level) -> Result<Self> {
+        level.check_enabled().map_err(|e| at!(e))?;
+        Ok(Self::new(level))
     }
 
     /// Configures wire-exact SIMD encoding options ([`SimdOptions`]).
@@ -522,6 +618,15 @@ impl BlockEncoder {
     #[inline]
     pub fn set_level(&mut self, level: Level) {
         self.level = level;
+    }
+
+    /// Updates the compression level while retaining already-allocated scratch, returning
+    /// [`Error::UnsupportedFeature`] immediately if `level`'s required Cargo feature is disabled.
+    #[inline]
+    pub fn try_set_level(&mut self, level: Level) -> Result<()> {
+        level.check_enabled().map_err(|e| at!(e))?;
+        self.level = level;
+        Ok(())
     }
 
     /// Updates SIMD encoding options while retaining already-allocated scratch.

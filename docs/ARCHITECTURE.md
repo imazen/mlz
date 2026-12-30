@@ -11,8 +11,8 @@
 1. **Pure safe-Rust:** `#![forbid(unsafe_code)]` across the entire crate. SIMD kernels use `archmage` (`#[attune]`/`attuned!`) without ever exposing `archmage` types or tokens in the public API. Zero `magetypes` dependency in core MinLZ/PivCo.
 2. **Both `core`-only (`no_alloc`) AND full `alloc` (`whereat` + `how-far`) APIs — 100% additive:**
    - **Zero-`alloc` `core`-only layer** (works with `--no-default-features --features decode-classic`, `--features ext-transforms`, or `--features ext-rans-decode`, even on bare-metal `thumbv7em-none-eabihf` with no global allocator): `parse_block_header`, `decoded_block_len`, `ClassicDecoder`, `ext::transforms::*`, and `ext::rans::{parse_header, decode_chunk_into, Decoder}` return `core::result::Result<T, Error>` and accept `Option<&dyn enough::Stop>`.
-   - **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`, `ext-rans-encode`, `stream`, `std`, `default`): `BlockDecoder`, `SimdBlockDecoder`, `pivco::*`, `BlockEncoder`, `StreamDecoder`, `StreamEncoder`, and `ext::rans::{Encoder, compress, decompress, Decoder::decode_to_vec}` return `core::result::Result<T, whereat::At<Error>>` (with `whereat::define_at_crate_info!()`) and accept `Option<&dyn how_far::Pulse>` (wrapping `enough::Stop` via `how_far::StopOnly`).
-   - No Cargo feature ever changes an existing function's signature.
+   - **Full `alloc` layer** (`alloc`, implied by `decode-pivco`, `decode-simd`, `encode-*`, `ext-rans-encode`, `stream`, `std`, `default`): `BlockDecoder`, `SimdBlockDecoder`, `pivco::*`, `BlockEncoder`, `StreamDecoder`, `StreamEncoder`, and `ext::rans::{Encoder, compress, decompress, Decoder::decode_to_vec}` return `core::result::Result<T, whereat::At<Error>>` (with `whereat::define_at_crate_info!()`) and accept `Option<&dyn how_far::Pulse>` (wrapping `enough::Stop` via `how_far::StopOnly`). Because `Error: Copy`, crates with their own error enum can bridge both layers with `.map_err(map_err)` (`CoreResult`) and `.map_err(|e| map_err(*e.error()))` (`Result`).
+   - No Cargo feature ever changes an existing function's signature. All `Level` variants stay nameable across feature subsets; callers can validate availability at compile time (`const { assert!(Level::Ultra.is_enabled()); }`) or construction time (`BlockEncoder::try_new(level)`).
 3. **Compression-bomb & DoS hardening:**
    - Mandatory/configurable `max_output_size` and optional `max_expansion_ratio` checked *before* allocating output or scratch.
    - Zero-allocation structural pre-validation of SIMD block headers and section records before sizing `lits.buf` — bounding literal scratch to the actual declared literal byte count (never blindly allocating 8 MiB from a 70-byte corrupt header).
@@ -39,10 +39,10 @@ Default features: `default = ["std", "decode", "encode", "stream", "simd"]`.
 | `std` | `alloc` | Runtime x86-64 CPU detection, `std::io::{Read, Write}` stream adapters, `std::error::Error` |
 | `alloc` | `bytemuck`, `whereat`, `how-far` | Heap scratch, `*_to_vec` helpers, `At<Error>` traces, `Pulse` progress |
 | `decode-classic` | *(none — `core`-only!)* | `ClassicDecoder` (Literal + Classic LZ77, `0 B` runtime heap alloc) |
-| `decode-pivco` | `alloc` | `pivco::Table` + `pivco::Decoder` (standalone PivCo PH blocks, `1..=65,535 B`) |
+| `decode-pivco` | `alloc` | `pivco::Table`, `pivco::Decoder` (standalone PH blocks, `1..=65,535 B`), and `pivco::FramedDecoder` (`[b'P', 0x01]` multi-chunk framing) |
 | `decode-simd` | `decode-pivco` | `SimdBlockDecoder` (MinLZ v1.1 SIMD + Literal blocks) |
 | `decode` | `decode-classic`, `decode-simd` | Full MinLZ v1.1 block decode umbrella |
-| `encode-pivco` | `alloc` | `pivco::Encoder`, `pivco::Shaper`, `pivco::build_lengths` |
+| `encode-pivco` | `alloc` | `pivco::Encoder`, `pivco::Shaper`, `pivco::build_lengths`, and `pivco::FramedEncoder` |
 | `encode-classic` | `alloc` | Classic encoders (`SuperFast` -1, `Uncompressed` 0, `Fastest` 1, `Balanced` 2, `Smallest` 3) |
 | `encode-simd` | `encode-pivco` | SIMD encoders (`SuperFastSimd` 4, `FastestSimd` 5, `BalancedSimd` 6, `SmallestSimd` 7 + `SimdOptions` incl. `delta_literals`) |
 | `encode-ultra` | `encode-simd` | Optimal binary-tree + DP encoders (`Ultra` 8 + `UltraSimd` 9) |
@@ -50,7 +50,7 @@ Default features: `default = ["std", "decode", "encode", "stream", "simd"]`.
 | `stream` | `alloc`, `zenhash` | Framed `.mz` streams (CRC-32C, chunk-interleaved XXH3-64, EOF, `0x40` Index, `StreamReadSeeker`, padding, user chunks, `std::thread::scope` concurrency) |
 | `simd` | `archmage` | Safe SIMD kernels (AVX2 V3, NEON, WASM128); disable for scalar + zero proc-macros |
 | `avx512` | `simd`, `archmage/avx512` | Opt-in AVX-512 V4x (`F/BW/VL/VBMI/VBMI2/VPOPCNTDQ`) + AVX-512 histogram |
-| `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`bss2/4/8`, `zsplit_f32/bf16/f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen` `u8`/`u16`/`u32`/`u64`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`) |
+| `ext-transforms` | *(none — `core`-only!)* | 1D reversible transforms (`bss2/4/8` contiguous & `*_planes`, `zsplit_f32/bf16/f16`, `zigzag`, `delta`, `float_total_order`, `narrow`/`widen` `u8`/`u16`/`u32`/`u64`) with 4-ISA SIMD (`AVX-512`/`AVX2`/`NEON`/`WASM128`) |
 | `ext-rans-decode` | *(none — `core`-only!)* | 4-way 12-bit order-0 byte rANS decoder (`decode_chunk_into`, `parse_header`, `Decoder`, `0 B` heap alloc; additive `decode_to_vec` / `decompress` when `alloc` is enabled) |
 | `ext-rans-encode` | `alloc` | Reusable 4-way 12-bit order-0 byte rANS encoder (`Config`, `Encoder`, `compress`, deterministic pure-integer normalization) |
 | `ext-rans` | `ext-rans-decode`, `ext-rans-encode` | Convenience umbrella for both `mlz::ext::rans` decode and encode |
@@ -88,7 +88,7 @@ src/
 ├── error.rs                    # Error, Limits, BlockFormat, BlockHeader, ResourceEstimate
 ├── varint.rs                   # get_uvarint, put_uvarint, rvarint, OFF_TAB, LAYOUTS
 ├── pivco/                      # [decode-pivco / encode-pivco]
-│   ├── mod.rs, table.rs, decode.rs, scalar.rs
+│   ├── mod.rs, table.rs, decode.rs, framed.rs, scalar.rs
 │   ├── simd_x86_avx2.rs, simd_x86_avx512.rs, simd_neon.rs, simd_wasm.rs
 │   └── huffman.rs, joint.rs, encode.rs, simd_x86_enc_avx2.rs, simd_x86_enc_avx512.rs, simd_neon_encode.rs
 ├── block/                      # [decode-classic / decode-simd / encode-*]

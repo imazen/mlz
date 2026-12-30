@@ -37,6 +37,13 @@
 //!    `BlockDecoder`, `SimdBlockDecoder`, `pivco`, `BlockEncoder`, and `stream::*` return
 //!    `Result<T>` (`Result<T, whereat::At<Error>>`) and accept `Option<&dyn how_far::Pulse>`.
 //!
+//! ## Bridging errors into an application error type
+//!
+//! [`Error`] implements [`Copy`], so mapping both layers into your own error type is a one-liner:
+//! - For `core`-only APIs returning [`CoreResult<T>`]: `.map_err(my_err)`
+//! - For `alloc` APIs returning `Result<T>` (`whereat::At<Error>`): `.map_err(|e| my_err(*e.error()))`
+//!   (or `.map_err(my_err_with_trace)` if you want to preserve `whereat`'s source-location trace).
+//!
 //! # Quick start
 //!
 //! ```

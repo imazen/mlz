@@ -6,31 +6,31 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: mlz.txt 406 lines (supported surface) | mlz.features.txt 104 added (features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-rans,ext-rans-decode,ext-rans-encode,ext-transforms,simd,std,stream) | mlz.internal.txt 28 lines (28 hidden + 0 excluded-feature)
+# files: mlz.txt 456 lines (supported surface) | mlz.features.txt 110 added (features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-rans,ext-rans-decode,ext-rans-encode,ext-transforms,simd,std,stream) | mlz.internal.txt 32 lines (32 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 5
-#   pub types (struct/enum/trait/alias)        49
-#   pub consts/statics                        197
-#   free functions                             12
-#   inherent methods                          130
+#   pub types (struct/enum/trait/alias)        53
+#   pub consts/statics                        222
+#   free functions                             15
+#   inherent methods                          144
 #   struct fields                              24
 #   enum variants                              60
 #   re-exports                                  6
-#   trait roster entries (type × trait)       150
-#   auto-trait-complete types                  12
-#   auto-trait exceptions                      13
+#   trait roster entries (type × trait)       174
+#   auto-trait-complete types                  14
+#   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          332
+#   (root)                          360
 #   block                            43
 #   error                            45
-#   pivco                            23
-#   stream                           40
+#   pivco                            39
+#   stream                           42
 
-## items (367 lines)
+## items (411 lines)
 
 pub mod mlz
 pub use At
@@ -52,8 +52,10 @@ pub block::Level::Ultra
 pub block::Level::UltraSimd
 pub block::Level::Uncompressed
 pub const fn Level::from_numeric(i32) -> core::option::Option<Self> [also: (root)]
+pub const fn Level::is_enabled(self) -> bool [also: (root)]
 pub const fn Level::is_simd(self) -> bool [also: (root)]
 pub const fn Level::numeric(self) -> i32 [also: (root)]
+pub const fn Level::required_feature(self) -> core::option::Option<&'static str> [also: (root)]
 pub fn block::BlockDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
 pub fn block::BlockDecoder::decode_reuse_vec(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<()>
 pub fn block::BlockDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
@@ -72,6 +74,8 @@ pub const fn BlockEncoder::new(Level) -> Self [also: (root)]
 pub fn BlockEncoder::retained_bytes(&self) -> usize
 pub fn BlockEncoder::set_level(&mut self, Level)
 pub fn BlockEncoder::set_simd_options(&mut self, SimdOptions)
+pub fn BlockEncoder::try_new(Level) -> error::Result<Self>
+pub fn BlockEncoder::try_set_level(&mut self, Level) -> error::Result<()>
 pub const fn BlockEncoder::with_simd_options(self, SimdOptions) -> Self [also: (root)]
 pub fn block::ClassicDecoder::decode_into(&self, &[u8], &mut [u8], core::option::Option<&dyn enough::Stop>) -> error::CoreResult<error::DecodeOutcome>
 pub fn block::ClassicDecoder::decode_to_vec(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
@@ -174,6 +178,37 @@ pub fn pivco::Encoder::encode_to_vec(&mut self, &[u8], &pivco::Table, core::opti
 pub fn pivco::Encoder::histogram(&mut self, &mut [u64; 256], &[u8])
 pub const fn pivco::Encoder::new() -> Self
 pub fn pivco::Encoder::retained_bytes(&self) -> usize
+#[non_exhaustive] pub struct pivco::FramedConfig
+pub const fn pivco::FramedConfig::chunk_size(&self) -> usize
+pub const fn pivco::FramedConfig::new() -> Self
+pub const fn pivco::FramedConfig::reuse_tables(&self) -> bool
+pub const fn pivco::FramedConfig::shape_tables(&self) -> bool
+pub const fn pivco::FramedConfig::with_chunk_size(self, usize) -> Self
+pub const fn pivco::FramedConfig::with_reuse_tables(self, bool) -> Self
+pub const fn pivco::FramedConfig::with_shape_tables(self, bool) -> Self
+pub struct pivco::FramedDecoder
+pub fn pivco::FramedDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
+pub fn pivco::FramedDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn pivco::FramedDecoder::estimate_resources(&pivco::FramedHeader) -> error::ResourceEstimate
+pub const fn pivco::FramedDecoder::limits(&self) -> error::Limits
+pub const fn pivco::FramedDecoder::new() -> Self
+pub fn pivco::FramedDecoder::retained_bytes(&self) -> usize
+pub fn pivco::FramedDecoder::set_limits(&mut self, error::Limits)
+pub const fn pivco::FramedDecoder::with_limits(self, error::Limits) -> Self
+pub const fn pivco::FramedDecoder::with_max_output_size(self, core::option::Option<u64>) -> Self
+pub struct pivco::FramedEncoder
+pub const fn pivco::FramedEncoder::config(&self) -> pivco::FramedConfig
+pub fn pivco::FramedEncoder::encode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<usize>
+pub fn pivco::FramedEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn pivco::FramedEncoder::new() -> Self
+pub fn pivco::FramedEncoder::retained_bytes(&self) -> usize
+pub fn pivco::FramedEncoder::set_config(&mut self, pivco::FramedConfig)
+pub const fn pivco::FramedEncoder::with_config(pivco::FramedConfig) -> Self
+#[non_exhaustive] pub struct pivco::FramedHeader
+pub const fn pivco::FramedHeader::chunk_count(&self) -> u64
+pub const fn pivco::FramedHeader::chunk_size(&self) -> usize
+pub const fn pivco::FramedHeader::decoded_len(&self) -> u64
+pub const fn pivco::FramedHeader::estimate_decode_memory(&self) -> error::ResourceEstimate
 pub struct pivco::Shaper
 pub fn pivco::Shaper::shape(&mut self, &[u64; 256], &mut [u8; 256]) -> bool
 pub fn pivco::Shaper::shape_range(&mut self, &[u64; 256], &mut [u8; 256], usize, usize) -> bool
@@ -187,8 +222,13 @@ pub fn pivco::Table::read_nibble_header_into(&mut self, &[u8]) -> error::Result<
 pub fn pivco::Table::set_lengths(&mut self, &[u8; 256]) -> error::Result<()>
 pub const fn pivco::Table::valid(&self) -> bool
 pub fn pivco::Table::write_nibble_header(&self, &mut alloc::vec::Vec<u8>) -> error::Result<()>
+pub const pivco::DEFAULT_FRAMED_CHUNK_SIZE: usize
 pub const pivco::MAX_CODE_LEN: usize
 pub fn pivco::build_lengths(&[u64], &mut [u8; 256]) -> bool
+pub fn pivco::compress_framed(&[u8]) -> error::Result<alloc::vec::Vec<u8>>
+pub fn pivco::decompress_framed(&[u8], usize) -> error::Result<alloc::vec::Vec<u8>>
+pub const fn pivco::max_framed_encoded_len(usize, usize) -> core::option::Option<usize>
+pub fn pivco::parse_framed_header(&[u8]) -> error::CoreResult<pivco::FramedHeader>
 pub mod stream
 pub struct stream::OffsetPair
 pub stream::OffsetPair::compressed: u64
@@ -220,6 +260,7 @@ pub fn stream::StreamEncoder::encode_into(&mut self, &[u8], &mut alloc::vec::Vec
 pub fn stream::StreamEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
 pub fn stream::StreamEncoder::encode_with_index(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<(alloc::vec::Vec<u8>, core::option::Option<StreamIndex>)>
 pub fn stream::StreamEncoder::new(stream::StreamConfig) -> Self
+pub fn stream::StreamEncoder::try_new(stream::StreamConfig) -> error::Result<Self>
 pub const fn stream::StreamHeader::max_block_size(&self) -> usize [also: (root)]
 pub const fn stream::StreamHeader::uses_simd(&self) -> bool [also: (root)]
 pub fn StreamIndex::add(&mut self, u64, u64) -> error::Result<()>
@@ -324,6 +365,8 @@ pub fn BlockEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn h
 pub fn BlockEncoder::retained_bytes(&self) -> usize
 pub fn BlockEncoder::set_level(&mut self, Level)
 pub fn BlockEncoder::set_simd_options(&mut self, SimdOptions)
+pub fn BlockEncoder::try_new(Level) -> error::Result<Self>
+pub fn BlockEncoder::try_set_level(&mut self, Level) -> error::Result<()>
 #[non_exhaustive] pub struct BlockHeader [also: error]
 pub struct ClassicDecoder [also: block]
 pub fn block::ClassicDecoder::decode_into(&self, &[u8], &mut [u8], core::option::Option<&dyn enough::Stop>) -> error::CoreResult<error::DecodeOutcome>
@@ -351,6 +394,7 @@ pub fn stream::StreamEncoder::encode_into(&mut self, &[u8], &mut alloc::vec::Vec
 pub fn stream::StreamEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
 pub fn stream::StreamEncoder::encode_with_index(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<(alloc::vec::Vec<u8>, core::option::Option<StreamIndex>)>
 pub fn stream::StreamEncoder::new(stream::StreamConfig) -> Self
+pub fn stream::StreamEncoder::try_new(stream::StreamConfig) -> error::Result<Self>
 pub struct StreamHeader [also: stream]
 pub struct StreamIndex [also: stream]
 pub fn StreamIndex::add(&mut self, u64, u64) -> error::Result<()>
@@ -400,7 +444,7 @@ pub fn parse_block_header(&[u8]) -> error::CoreResult<error::BlockHeader> [also:
 pub type CoreResult<T> = core::result::Result<T, error::Error> [also: error]
 pub type Result<T> = core::result::Result<T, whereat::at::At<error::Error>> [also: error]
 
-## trait impls (25 types)
+## trait impls (29 types)
 
 BlockEncoder: Debug, Forget, Move
 Level: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
@@ -420,6 +464,10 @@ error::Limits: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 error::ResourceEstimate: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
 pivco::Decoder: Debug, Default, Forget, Move
 pivco::Encoder: Debug, Default, Forget, Move
+pivco::FramedConfig: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+pivco::FramedDecoder: Debug, Default, Forget, Move
+pivco::FramedEncoder: Debug, Default, Forget, Move
+pivco::FramedHeader: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
 pivco::Shaper: Debug, Forget, Move
 pivco::Table: Clone, Debug, Default, Forget, Move
 stream::OffsetPair: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
@@ -430,7 +478,7 @@ stream::StreamHeader: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
 
 ## auto traits
 
-12 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+14 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 BlockEncoder: !Freeze !Send !Sync !Unpin !UnwindSafe
 StreamIndex: !Freeze !Send !Sync !Unpin !UnwindSafe
 StreamReadSeeker<R>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
@@ -441,6 +489,8 @@ block::SimdBlockDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
 error::Error: !Freeze !Send !Unpin !UnwindSafe
 pivco::Decoder: !Freeze !Send !Sync !Unpin !UnwindSafe
 pivco::Encoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+pivco::FramedDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+pivco::FramedEncoder: !Freeze !Send !Sync !Unpin !UnwindSafe
 pivco::Shaper: !Freeze !Send !Sync !Unpin !UnwindSafe
 stream::StreamDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
 stream::StreamEncoder: !Freeze !Send !Sync !Unpin !UnwindSafe

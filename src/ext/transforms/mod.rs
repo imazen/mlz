@@ -144,6 +144,88 @@ pub fn byte_unshuffle(
     Ok(())
 }
 
+#[inline]
+fn check_out_planes<const N: usize>(planes: &[&mut [u8]; N], expected: usize) -> CoreResult<()> {
+    let mut min_len = usize::MAX;
+    let mut any_diff = false;
+    for p in planes {
+        if p.len() != expected {
+            any_diff = true;
+        }
+        if p.len() < min_len {
+            min_len = p.len();
+        }
+    }
+    if any_diff {
+        if min_len < expected {
+            return Err(Error::InsufficientSpace {
+                needed: expected,
+                available: min_len,
+            });
+        }
+        return Err(Error::InvalidConfig(
+            "output plane lengths must equal element count",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_in_planes<const N: usize>(planes: &[&[u8]; N], dst_len: usize) -> CoreResult<usize> {
+    let n = planes[0].len();
+    for p in &planes[1..] {
+        if p.len() != n {
+            return Err(Error::InvalidConfig("input plane lengths must match"));
+        }
+    }
+    let needed = n
+        .checked_mul(N)
+        .ok_or(Error::InvalidConfig("interleaved output length overflow"))?;
+    if dst_len != needed {
+        return Err(Error::InsufficientSpace {
+            needed,
+            available: dst_len,
+        });
+    }
+    Ok(n)
+}
+
+#[inline]
+fn bss2_encode_inner(src: &[u8], lo: &mut [u8], hi: &mut [u8], n: usize) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::bss2_encode_simd(src, lo, hi)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for i in done..n {
+        lo[i] = src[i * 2];
+        hi[i] = src[i * 2 + 1];
+    }
+}
+
+#[inline]
+fn bss2_decode_inner(lo: &[u8], hi: &[u8], dst: &mut [u8], n: usize) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::bss2_decode_simd(lo, hi, dst)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for i in done..n {
+        dst[i * 2] = lo[i];
+        dst[i * 2 + 1] = hi[i];
+    }
+}
+
 /// 2-byte stream split (`i16`/`u16`/`f16`/`bf16`): separates byte 0 and byte 1 into two
 /// contiguous planes. Trailing odd byte (if any) is copied untouched.
 pub fn bss2_encode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreResult<()> {
@@ -155,23 +237,33 @@ pub fn bss2_encode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
         BytePlaneOrder::LsbFirst => (p0, p1),
         BytePlaneOrder::MsbFirst => (p1, p0),
     };
-    let done = {
-        #[cfg(feature = "simd")]
-        {
-            simd::bss2_encode_simd(&src[..n * 2], lo, hi)
-        }
-        #[cfg(not(feature = "simd"))]
-        {
-            0usize
-        }
-    };
-    for i in done..n {
-        lo[i] = src[i * 2];
-        hi[i] = src[i * 2 + 1];
-    }
+    bss2_encode_inner(&src[..n * 2], lo, hi, n);
     if !tail.is_empty() {
         tail[0] = src[n * 2];
     }
+    Ok(())
+}
+
+/// Separate-plane variant of [`bss2_encode`]: splits `src` (length must be a multiple of `2`)
+/// directly into two caller-owned plane slices ordered by `order` (`[lo, hi]` for
+/// [`BytePlaneOrder::LsbFirst`], `[hi, lo]` for [`BytePlaneOrder::MsbFirst`]).
+pub fn bss2_encode_planes(
+    src: &[u8],
+    planes: [&mut [u8]; 2],
+    order: BytePlaneOrder,
+) -> CoreResult<()> {
+    let n = check_multiple(
+        src.len(),
+        2,
+        "bss2_encode_planes input length must be a multiple of 2",
+    )?;
+    check_out_planes(&planes, n)?;
+    let [p0, p1] = planes;
+    let (lo, hi) = match order {
+        BytePlaneOrder::LsbFirst => (p0, p1),
+        BytePlaneOrder::MsbFirst => (p1, p0),
+    };
+    bss2_encode_inner(src, lo, hi, n);
     Ok(())
 }
 
@@ -185,10 +277,42 @@ pub fn bss2_decode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
         BytePlaneOrder::LsbFirst => (p0, p1),
         BytePlaneOrder::MsbFirst => (p1, p0),
     };
+    bss2_decode_inner(lo, hi, &mut dst[..n * 2], n);
+    if !tail.is_empty() {
+        dst[n * 2] = tail[0];
+    }
+    Ok(())
+}
+
+/// Separate-plane inverse of [`bss2_encode_planes`]: interleaves two caller-owned byte planes
+/// ordered by `order` directly into `dst` with zero intermediate join buffer.
+pub fn bss2_decode_planes(
+    planes: [&[u8]; 2],
+    dst: &mut [u8],
+    order: BytePlaneOrder,
+) -> CoreResult<()> {
+    let n = check_in_planes(&planes, dst.len())?;
+    let (lo, hi) = match order {
+        BytePlaneOrder::LsbFirst => (planes[0], planes[1]),
+        BytePlaneOrder::MsbFirst => (planes[1], planes[0]),
+    };
+    bss2_decode_inner(lo, hi, dst, n);
+    Ok(())
+}
+
+#[inline]
+fn bss4_encode_inner(
+    src: &[u8],
+    b0: &mut [u8],
+    b1: &mut [u8],
+    b2: &mut [u8],
+    b3: &mut [u8],
+    n: usize,
+) {
     let done = {
         #[cfg(feature = "simd")]
         {
-            simd::bss2_decode_simd(lo, hi, &mut dst[..n * 2])
+            simd::bss4_encode_simd(src, b0, b1, b2, b3)
         }
         #[cfg(not(feature = "simd"))]
         {
@@ -196,13 +320,33 @@ pub fn bss2_decode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
         }
     };
     for i in done..n {
-        dst[i * 2] = lo[i];
-        dst[i * 2 + 1] = hi[i];
+        let base = i * 4;
+        b0[i] = src[base];
+        b1[i] = src[base + 1];
+        b2[i] = src[base + 2];
+        b3[i] = src[base + 3];
     }
-    if !tail.is_empty() {
-        dst[n * 2] = tail[0];
+}
+
+#[inline]
+fn bss4_decode_inner(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], dst: &mut [u8], n: usize) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::bss4_decode_simd(b0, b1, b2, b3, dst)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for i in done..n {
+        let base = i * 4;
+        dst[base] = b0[i];
+        dst[base + 1] = b1[i];
+        dst[base + 2] = b2[i];
+        dst[base + 3] = b3[i];
     }
-    Ok(())
 }
 
 /// 4-byte stream split (`f32`/`i32`/`u32`): separates 4 byte lanes into 4 contiguous planes.
@@ -217,26 +361,32 @@ pub fn bss4_encode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
         BytePlaneOrder::LsbFirst => (r0, r1, r2, r3),
         BytePlaneOrder::MsbFirst => (r3, r2, r1, r0),
     };
-    let done = {
-        #[cfg(feature = "simd")]
-        {
-            simd::bss4_encode_simd(&src[..n * 4], b0, b1, b2, b3)
-        }
-        #[cfg(not(feature = "simd"))]
-        {
-            0usize
-        }
-    };
-    for i in done..n {
-        let base = i * 4;
-        b0[i] = src[base];
-        b1[i] = src[base + 1];
-        b2[i] = src[base + 2];
-        b3[i] = src[base + 3];
-    }
+    bss4_encode_inner(&src[..n * 4], b0, b1, b2, b3, n);
     if !tail.is_empty() {
         tail.copy_from_slice(&src[n * 4..]);
     }
+    Ok(())
+}
+
+/// Separate-plane variant of [`bss4_encode`]: splits `src` (length must be a multiple of `4`)
+/// directly into four caller-owned plane slices ordered by `order`.
+pub fn bss4_encode_planes(
+    src: &[u8],
+    planes: [&mut [u8]; 4],
+    order: BytePlaneOrder,
+) -> CoreResult<()> {
+    let n = check_multiple(
+        src.len(),
+        4,
+        "bss4_encode_planes input length must be a multiple of 4",
+    )?;
+    check_out_planes(&planes, n)?;
+    let [r0, r1, r2, r3] = planes;
+    let (b0, b1, b2, b3) = match order {
+        BytePlaneOrder::LsbFirst => (r0, r1, r2, r3),
+        BytePlaneOrder::MsbFirst => (r3, r2, r1, r0),
+    };
+    bss4_encode_inner(src, b0, b1, b2, b3, n);
     Ok(())
 }
 
@@ -252,27 +402,65 @@ pub fn bss4_decode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
         BytePlaneOrder::LsbFirst => (r0, r1, r2, r3),
         BytePlaneOrder::MsbFirst => (r3, r2, r1, r0),
     };
+    bss4_decode_inner(b0, b1, b2, b3, &mut dst[..n * 4], n);
+    if !tail.is_empty() {
+        dst[n * 4..].copy_from_slice(tail);
+    }
+    Ok(())
+}
+
+/// Separate-plane inverse of [`bss4_encode_planes`]: interleaves four caller-owned byte planes
+/// ordered by `order` directly into `dst` with zero intermediate join buffer.
+pub fn bss4_decode_planes(
+    planes: [&[u8]; 4],
+    dst: &mut [u8],
+    order: BytePlaneOrder,
+) -> CoreResult<()> {
+    let n = check_in_planes(&planes, dst.len())?;
+    let (b0, b1, b2, b3) = match order {
+        BytePlaneOrder::LsbFirst => (planes[0], planes[1], planes[2], planes[3]),
+        BytePlaneOrder::MsbFirst => (planes[3], planes[2], planes[1], planes[0]),
+    };
+    bss4_decode_inner(b0, b1, b2, b3, dst, n);
+    Ok(())
+}
+
+#[inline]
+fn bss8_encode_inner(src: &[u8], planes: &mut [&mut [u8]; 8]) {
     let done = {
         #[cfg(feature = "simd")]
         {
-            simd::bss4_decode_simd(b0, b1, b2, b3, &mut dst[..n * 4])
+            simd::bss8_encode_simd(src, planes)
         }
         #[cfg(not(feature = "simd"))]
         {
             0usize
         }
     };
-    for i in done..n {
-        let base = i * 4;
-        dst[base] = b0[i];
-        dst[base + 1] = b1[i];
-        dst[base + 2] = b2[i];
-        dst[base + 3] = b3[i];
+    for (w, plane) in planes.iter_mut().enumerate() {
+        for (i, slot) in plane.iter_mut().enumerate().skip(done) {
+            *slot = src[i * 8 + w];
+        }
     }
-    if !tail.is_empty() {
-        dst[n * 4..].copy_from_slice(tail);
+}
+
+#[inline]
+fn bss8_decode_inner(planes: [&[u8]; 8], dst: &mut [u8]) {
+    let done = {
+        #[cfg(feature = "simd")]
+        {
+            simd::bss8_decode_simd(planes, dst)
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            0usize
+        }
+    };
+    for (w, plane) in planes.into_iter().enumerate() {
+        for (i, &b) in plane.iter().enumerate().skip(done) {
+            dst[i * 8 + w] = b;
+        }
     }
-    Ok(())
 }
 
 /// 8-byte stream split (`f64`/`i64`/`u64`): separates 8 byte lanes into 8 contiguous planes.
@@ -292,24 +480,32 @@ pub fn bss8_encode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
         BytePlaneOrder::LsbFirst => [p0, p1, p2, p3, p4, p5, p6, p7],
         BytePlaneOrder::MsbFirst => [p7, p6, p5, p4, p3, p2, p1, p0],
     };
-    let done = {
-        #[cfg(feature = "simd")]
-        {
-            simd::bss8_encode_simd(&src[..tail_off], &mut planes)
-        }
-        #[cfg(not(feature = "simd"))]
-        {
-            0usize
-        }
-    };
-    for (w, plane) in planes.iter_mut().enumerate() {
-        for (i, slot) in plane.iter_mut().enumerate().skip(done) {
-            *slot = src[i * 8 + w];
-        }
-    }
+    bss8_encode_inner(&src[..tail_off], &mut planes);
     if !tail.is_empty() {
         tail.copy_from_slice(&src[tail_off..]);
     }
+    Ok(())
+}
+
+/// Separate-plane variant of [`bss8_encode`]: splits `src` (length must be a multiple of `8`)
+/// directly into eight caller-owned plane slices ordered by `order`.
+pub fn bss8_encode_planes(
+    src: &[u8],
+    planes: [&mut [u8]; 8],
+    order: BytePlaneOrder,
+) -> CoreResult<()> {
+    let n = check_multiple(
+        src.len(),
+        8,
+        "bss8_encode_planes input length must be a multiple of 8",
+    )?;
+    check_out_planes(&planes, n)?;
+    let [p0, p1, p2, p3, p4, p5, p6, p7] = planes;
+    let mut ordered = match order {
+        BytePlaneOrder::LsbFirst => [p0, p1, p2, p3, p4, p5, p6, p7],
+        BytePlaneOrder::MsbFirst => [p7, p6, p5, p4, p3, p2, p1, p0],
+    };
+    bss8_encode_inner(src, &mut ordered);
     Ok(())
 }
 
@@ -330,24 +526,27 @@ pub fn bss8_decode(src: &[u8], dst: &mut [u8], order: BytePlaneOrder) -> CoreRes
         BytePlaneOrder::LsbFirst => [p0, p1, p2, p3, p4, p5, p6, p7],
         BytePlaneOrder::MsbFirst => [p7, p6, p5, p4, p3, p2, p1, p0],
     };
-    let done = {
-        #[cfg(feature = "simd")]
-        {
-            simd::bss8_decode_simd(planes, &mut dst[..tail_off])
-        }
-        #[cfg(not(feature = "simd"))]
-        {
-            0usize
-        }
-    };
-    for (w, plane) in planes.into_iter().enumerate() {
-        for (i, &b) in plane.iter().enumerate().skip(done) {
-            dst[i * 8 + w] = b;
-        }
-    }
+    bss8_decode_inner(planes, &mut dst[..tail_off]);
     if !tail.is_empty() {
         dst[tail_off..].copy_from_slice(tail);
     }
+    Ok(())
+}
+
+/// Separate-plane inverse of [`bss8_encode_planes`]: interleaves eight caller-owned byte planes
+/// ordered by `order` directly into `dst` with zero intermediate join buffer.
+pub fn bss8_decode_planes(
+    planes: [&[u8]; 8],
+    dst: &mut [u8],
+    order: BytePlaneOrder,
+) -> CoreResult<()> {
+    let _n = check_in_planes(&planes, dst.len())?;
+    let [p0, p1, p2, p3, p4, p5, p6, p7] = planes;
+    let ordered = match order {
+        BytePlaneOrder::LsbFirst => [p0, p1, p2, p3, p4, p5, p6, p7],
+        BytePlaneOrder::MsbFirst => [p7, p6, p5, p4, p3, p2, p1, p0],
+    };
+    bss8_decode_inner(ordered, dst);
     Ok(())
 }
 
