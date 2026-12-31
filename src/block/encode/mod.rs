@@ -54,20 +54,19 @@ use crate::error::{CoreResult, Error, MAX_BLOCK_SIZE, Result, max_encoded_block_
 
 /// Compression level selecting Classic vs SIMD block encoding and speed/ratio trade-off.
 ///
-/// Covers all upstream MinLZ v1.1 / Go `v1.3.3` compression levels (`-1..=9`). All variants are
-/// always nameable regardless of which `encode-*` Cargo features are enabled so downstream crates
-/// do not break under feature unification.
-///
-/// Use [`Level::is_enabled`] (including in a `const { assert!(Level::Ultra.is_enabled()); }`
-/// compile-time check), [`Level::required_feature`], or [`BlockEncoder::try_new`] to verify at
-/// compile or construction time that the Cargo feature required by a level is enabled rather than
-/// discovering [`Error::UnsupportedFeature`] during encoding.
+/// Covers all upstream MinLZ v1.1 / Go `v1.3.3` compression levels (`-1..=9`). Each variant is
+/// compile-time gated on the Cargo feature that implements it (`encode-classic`, `encode-simd`,
+/// or `encode-ultra`), while `#[non_exhaustive]` keeps downstream `match` expressions 100%
+/// additive under Cargo feature unification. Selecting a level whose feature is disabled fails
+/// immediately at compile time rather than at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Level {
     /// Classic MinLZ block, upstream `LevelSuperFast` (-1).
     ///
     /// **Requires feature:** `encode-classic` (included in `encode` and default features).
+    #[cfg(feature = "encode-classic")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-classic")))]
     SuperFast,
     /// Uncompressed literal block / `0x01` stream chunk, upstream `LevelUncompressed` (0).
     ///
@@ -76,38 +75,56 @@ pub enum Level {
     /// Classic MinLZ block, upstream `LevelFastest` (1).
     ///
     /// **Requires feature:** `encode-classic` (included in `encode` and default features).
+    #[cfg(feature = "encode-classic")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-classic")))]
     Fastest,
     /// Classic MinLZ block, upstream `LevelBalanced` (2).
     ///
     /// **Requires feature:** `encode-classic` (included in `encode` and default features).
+    #[cfg(feature = "encode-classic")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-classic")))]
     Balanced,
     /// Classic MinLZ block, upstream `LevelSmallest` (3).
     ///
     /// **Requires feature:** `encode-classic` (included in `encode` and default features).
+    #[cfg(feature = "encode-classic")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-classic")))]
     Smallest,
     /// SIMD MinLZ v1.1 block, upstream `LevelSuperFastSIMD` (4).
     ///
     /// **Requires feature:** `encode-simd` (included in `encode` and default features).
+    #[cfg(feature = "encode-simd")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-simd")))]
     SuperFastSimd,
     /// SIMD MinLZ v1.1 block, upstream `LevelFastestSIMD` (5).
     ///
     /// **Requires feature:** `encode-simd` (included in `encode` and default features).
+    #[cfg(feature = "encode-simd")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-simd")))]
     FastestSimd,
     /// SIMD MinLZ v1.1 block, upstream `LevelBalancedSIMD` (6).
     ///
     /// **Requires feature:** `encode-simd` (included in `encode` and default features).
+    #[cfg(feature = "encode-simd")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-simd")))]
     BalancedSimd,
     /// SIMD MinLZ v1.1 block, upstream `LevelSmallestSIMD` (7).
     ///
     /// **Requires feature:** `encode-simd` (included in `encode` and default features).
+    #[cfg(feature = "encode-simd")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-simd")))]
     SmallestSimd,
     /// Optimal binary-tree + DP Classic MinLZ block, upstream `LevelUltra` (8).
     ///
     /// **Requires feature:** `encode-ultra` (included in `encode` and default features).
+    #[cfg(feature = "encode-ultra")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-ultra")))]
     Ultra,
     /// Optimal binary-tree + DP SIMD MinLZ v1.1 block, upstream `LevelUltraSIMD` (9).
     ///
     /// **Requires feature:** `encode-ultra` (included in `encode` and default features).
+    #[cfg(feature = "encode-ultra")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "encode-ultra")))]
     UltraSimd,
 }
 
@@ -129,19 +146,32 @@ impl Default for Level {
 
 impl Level {
     /// Maps an upstream MinLZ numeric level (`-1..=9`) to [`Level`].
+    ///
+    /// Returns `None` if `level` is outside `-1..=9` or requires an `encode-*` Cargo feature
+    /// that is not enabled in the current build.
     #[inline]
     pub const fn from_numeric(level: i32) -> Option<Self> {
         match level {
+            #[cfg(feature = "encode-classic")]
             -1 => Some(Self::SuperFast),
             0 => Some(Self::Uncompressed),
+            #[cfg(feature = "encode-classic")]
             1 => Some(Self::Fastest),
+            #[cfg(feature = "encode-classic")]
             2 => Some(Self::Balanced),
+            #[cfg(feature = "encode-classic")]
             3 => Some(Self::Smallest),
+            #[cfg(feature = "encode-simd")]
             4 => Some(Self::SuperFastSimd),
+            #[cfg(feature = "encode-simd")]
             5 => Some(Self::FastestSimd),
+            #[cfg(feature = "encode-simd")]
             6 => Some(Self::BalancedSimd),
+            #[cfg(feature = "encode-simd")]
             7 => Some(Self::SmallestSimd),
+            #[cfg(feature = "encode-ultra")]
             8 => Some(Self::Ultra),
+            #[cfg(feature = "encode-ultra")]
             9 => Some(Self::UltraSimd),
             _ => None,
         }
@@ -151,16 +181,26 @@ impl Level {
     #[inline]
     pub const fn numeric(self) -> i32 {
         match self {
+            #[cfg(feature = "encode-classic")]
             Self::SuperFast => -1,
             Self::Uncompressed => 0,
+            #[cfg(feature = "encode-classic")]
             Self::Fastest => 1,
+            #[cfg(feature = "encode-classic")]
             Self::Balanced => 2,
+            #[cfg(feature = "encode-classic")]
             Self::Smallest => 3,
+            #[cfg(feature = "encode-simd")]
             Self::SuperFastSimd => 4,
+            #[cfg(feature = "encode-simd")]
             Self::FastestSimd => 5,
+            #[cfg(feature = "encode-simd")]
             Self::BalancedSimd => 6,
+            #[cfg(feature = "encode-simd")]
             Self::SmallestSimd => 7,
+            #[cfg(feature = "encode-ultra")]
             Self::Ultra => 8,
+            #[cfg(feature = "encode-ultra")]
             Self::UltraSimd => 9,
         }
     }
@@ -168,72 +208,14 @@ impl Level {
     /// Returns `true` if this level emits MinLZ v1.1 SIMD blocks.
     #[inline]
     pub const fn is_simd(self) -> bool {
-        matches!(
-            self,
-            Self::SuperFastSimd
-                | Self::FastestSimd
-                | Self::BalancedSimd
-                | Self::SmallestSimd
-                | Self::UltraSimd
-        )
-    }
-
-    /// Returns the Cargo feature name required to encode at this level, or `None` for
-    /// [`Level::Uncompressed`] (available under any encoder feature).
-    #[inline]
-    pub const fn required_feature(self) -> Option<&'static str> {
         match self {
-            Self::Uncompressed => None,
-            Self::SuperFast | Self::Fastest | Self::Balanced | Self::Smallest => {
-                Some("encode-classic")
-            }
+            #[cfg(feature = "encode-simd")]
             Self::SuperFastSimd | Self::FastestSimd | Self::BalancedSimd | Self::SmallestSimd => {
-                Some("encode-simd")
+                true
             }
-            Self::Ultra | Self::UltraSimd => Some("encode-ultra"),
-        }
-    }
-
-    /// Returns `true` if the Cargo feature required to encode at this level is enabled in the
-    /// current build.
-    ///
-    /// Because this is a `const fn`, callers can enforce feature availability at **compile time**:
-    ///
-    /// ```
-    /// # #[cfg(feature = "encode-ultra")]
-    /// const { assert!(mlz::Level::Ultra.is_enabled(), "enable mlz/encode-ultra"); }
-    /// ```
-    #[inline]
-    pub const fn is_enabled(self) -> bool {
-        match self {
-            Self::Uncompressed => true,
-            Self::SuperFast | Self::Fastest | Self::Balanced | Self::Smallest => {
-                cfg!(feature = "encode-classic")
-            }
-            Self::SuperFastSimd | Self::FastestSimd | Self::BalancedSimd | Self::SmallestSimd => {
-                cfg!(feature = "encode-simd")
-            }
-            Self::Ultra | Self::UltraSimd => cfg!(feature = "encode-ultra"),
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn check_enabled(self) -> CoreResult<()> {
-        if self.is_enabled() {
-            Ok(())
-        } else {
-            Err(Error::UnsupportedFeature(match self {
-                Self::SuperFast | Self::Fastest | Self::Balanced | Self::Smallest => {
-                    "enable `encode-classic` for Classic compression levels"
-                }
-                Self::SuperFastSimd
-                | Self::FastestSimd
-                | Self::BalancedSimd
-                | Self::SmallestSimd => "enable `encode-simd` for SIMD compression levels",
-                Self::Ultra => "enable `encode-ultra` for Level::Ultra",
-                Self::UltraSimd => "enable `encode-ultra` for Level::UltraSimd",
-                Self::Uncompressed => "unreachable",
-            }))
+            #[cfg(feature = "encode-ultra")]
+            Self::UltraSimd => true,
+            _ => false,
         }
     }
 }
@@ -581,10 +563,6 @@ impl core::fmt::Debug for BlockEncoder {
 
 impl BlockEncoder {
     /// Creates a reusable block encoder configured for `level` without allocating.
-    ///
-    /// Note that `new` is infallible and defers checking whether `level`'s Cargo feature is
-    /// enabled until encoding. Prefer [`BlockEncoder::try_new`] (or a compile-time
-    /// `const { assert!(level.is_enabled()); }`) to catch missing `encode-*` features up front.
     #[inline]
     pub const fn new(level: Level) -> Self {
         Self {
@@ -596,14 +574,6 @@ impl BlockEncoder {
             simd_options: SimdOptions::new(),
             out_scratch: Vec::new(),
         }
-    }
-
-    /// Creates a reusable block encoder configured for `level` without allocating, returning
-    /// [`Error::UnsupportedFeature`] immediately if `level`'s required Cargo feature is disabled.
-    #[inline]
-    pub fn try_new(level: Level) -> Result<Self> {
-        level.check_enabled().map_err(|e| at!(e))?;
-        Ok(Self::new(level))
     }
 
     /// Configures wire-exact SIMD encoding options ([`SimdOptions`]).
@@ -618,15 +588,6 @@ impl BlockEncoder {
     #[inline]
     pub fn set_level(&mut self, level: Level) {
         self.level = level;
-    }
-
-    /// Updates the compression level while retaining already-allocated scratch, returning
-    /// [`Error::UnsupportedFeature`] immediately if `level`'s required Cargo feature is disabled.
-    #[inline]
-    pub fn try_set_level(&mut self, level: Level) -> Result<()> {
-        level.check_enabled().map_err(|e| at!(e))?;
-        self.level = level;
-        Ok(())
     }
 
     /// Updates SIMD encoding options while retaining already-allocated scratch.
@@ -918,171 +879,61 @@ impl BlockEncoder {
         let room = dst.len() - ENCODE_SLACK;
         match self.level {
             Level::Uncompressed => Ok(0),
-            Level::SuperFast => {
-                #[cfg(feature = "encode-classic")]
-                {
-                    run_classic_l0(&mut self.pool, &mut dst[..room], src, pulse)
-                }
-                #[cfg(not(feature = "encode-classic"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-classic` for Level::SuperFast",
-                    ))
-                }
-            }
-            Level::Fastest => {
-                #[cfg(feature = "encode-classic")]
-                {
-                    run_classic_l1(&mut self.pool, &mut dst[..room], src, pulse)
-                }
-                #[cfg(not(feature = "encode-classic"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-classic` for Level::Fastest",
-                    ))
-                }
-            }
-            Level::Balanced => {
-                #[cfg(feature = "encode-classic")]
-                {
-                    run_classic_l2(&mut self.pool, &mut dst[..room], src, pulse)
-                }
-                #[cfg(not(feature = "encode-classic"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-classic` for Level::Balanced",
-                    ))
-                }
-            }
-            Level::Smallest => {
-                #[cfg(feature = "encode-classic")]
-                {
-                    run_classic_l3(&mut self.pool, &mut dst[..room], src, pulse)
-                }
-                #[cfg(not(feature = "encode-classic"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-classic` for Level::Smallest",
-                    ))
-                }
-            }
-            Level::SuperFastSimd => {
-                #[cfg(feature = "encode-simd")]
-                {
-                    run_simd_super_fast(
-                        &mut self.pool,
-                        &mut self.simd_scratch,
-                        self.simd_options,
-                        &mut dst[..room],
-                        src,
-                        pulse,
-                    )
-                }
-                #[cfg(not(feature = "encode-simd"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-simd` for Level::SuperFastSimd",
-                    ))
-                }
-            }
-            Level::FastestSimd => {
-                #[cfg(feature = "encode-simd")]
-                {
-                    run_simd_fastest(
-                        &mut self.pool,
-                        &mut self.simd_scratch,
-                        self.simd_options,
-                        &mut dst[..room],
-                        src,
-                        pulse,
-                    )
-                }
-                #[cfg(not(feature = "encode-simd"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-simd` for Level::FastestSimd",
-                    ))
-                }
-            }
-            Level::BalancedSimd => {
-                #[cfg(feature = "encode-simd")]
-                {
-                    run_simd_balanced(
-                        &mut self.pool,
-                        &mut self.simd_scratch,
-                        self.simd_options,
-                        &mut dst[..room],
-                        src,
-                        pulse,
-                    )
-                }
-                #[cfg(not(feature = "encode-simd"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-simd` for Level::BalancedSimd",
-                    ))
-                }
-            }
-            Level::SmallestSimd => {
-                #[cfg(feature = "encode-simd")]
-                {
-                    run_simd_smallest(
-                        &mut self.pool,
-                        &mut self.simd_scratch,
-                        self.simd_options,
-                        &mut dst[..room],
-                        src,
-                        pulse,
-                    )
-                }
-                #[cfg(not(feature = "encode-simd"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-simd` for Level::SmallestSimd",
-                    ))
-                }
-            }
-            Level::Ultra => {
-                #[cfg(feature = "encode-ultra")]
-                {
-                    run_classic_ultra(&mut self.pool, &mut dst[..room], src, pulse)
-                }
-                #[cfg(not(feature = "encode-ultra"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-ultra` for Level::Ultra",
-                    ))
-                }
-            }
-            Level::UltraSimd => {
-                #[cfg(feature = "encode-ultra")]
-                {
-                    run_simd_ultra(
-                        &mut self.pool,
-                        &mut self.simd_scratch,
-                        self.simd_options,
-                        &mut dst[..room],
-                        src,
-                        pulse,
-                    )
-                }
-                #[cfg(not(feature = "encode-ultra"))]
-                {
-                    let _ = (room, src, pulse);
-                    Err(Error::UnsupportedFeature(
-                        "enable `encode-ultra` for Level::UltraSimd",
-                    ))
-                }
-            }
+            #[cfg(feature = "encode-classic")]
+            Level::SuperFast => run_classic_l0(&mut self.pool, &mut dst[..room], src, pulse),
+            #[cfg(feature = "encode-classic")]
+            Level::Fastest => run_classic_l1(&mut self.pool, &mut dst[..room], src, pulse),
+            #[cfg(feature = "encode-classic")]
+            Level::Balanced => run_classic_l2(&mut self.pool, &mut dst[..room], src, pulse),
+            #[cfg(feature = "encode-classic")]
+            Level::Smallest => run_classic_l3(&mut self.pool, &mut dst[..room], src, pulse),
+            #[cfg(feature = "encode-simd")]
+            Level::SuperFastSimd => run_simd_super_fast(
+                &mut self.pool,
+                &mut self.simd_scratch,
+                self.simd_options,
+                &mut dst[..room],
+                src,
+                pulse,
+            ),
+            #[cfg(feature = "encode-simd")]
+            Level::FastestSimd => run_simd_fastest(
+                &mut self.pool,
+                &mut self.simd_scratch,
+                self.simd_options,
+                &mut dst[..room],
+                src,
+                pulse,
+            ),
+            #[cfg(feature = "encode-simd")]
+            Level::BalancedSimd => run_simd_balanced(
+                &mut self.pool,
+                &mut self.simd_scratch,
+                self.simd_options,
+                &mut dst[..room],
+                src,
+                pulse,
+            ),
+            #[cfg(feature = "encode-simd")]
+            Level::SmallestSimd => run_simd_smallest(
+                &mut self.pool,
+                &mut self.simd_scratch,
+                self.simd_options,
+                &mut dst[..room],
+                src,
+                pulse,
+            ),
+            #[cfg(feature = "encode-ultra")]
+            Level::Ultra => run_classic_ultra(&mut self.pool, &mut dst[..room], src, pulse),
+            #[cfg(feature = "encode-ultra")]
+            Level::UltraSimd => run_simd_ultra(
+                &mut self.pool,
+                &mut self.simd_scratch,
+                self.simd_options,
+                &mut dst[..room],
+                src,
+                pulse,
+            ),
         }
     }
 }

@@ -140,101 +140,48 @@ fn core_only_rans_decode_smoke() {
 
 #[cfg(any(feature = "encode-classic", feature = "encode-simd"))]
 #[test]
-fn level_feature_gate_checks_match_build() {
-    use mlz::{BlockEncoder, Error, Level};
+fn level_variants_match_enabled_features() {
+    use mlz::{BlockEncoder, Level};
 
-    // Compile-time const evaluation check for Level::Uncompressed (always enabled under any encoder).
-    const {
-        assert!(Level::Uncompressed.is_enabled());
+    let sample = b"hello hello hello hello hello hello hello hello";
+    for n in -1i32..=9 {
+        let expect_enabled = match n {
+            0 => true,
+            -1 | 1..=3 => cfg!(feature = "encode-classic"),
+            4..=7 => cfg!(feature = "encode-simd"),
+            8..=9 => cfg!(feature = "encode-ultra"),
+            _ => unreachable!(),
+        };
+        let expect_simd = matches!(n, 4..=7 | 9);
+        match Level::from_numeric(n) {
+            Some(lvl) => {
+                assert!(expect_enabled, "from_numeric({n}) succeeded when disabled");
+                assert_eq!(lvl.numeric(), n);
+                assert_eq!(lvl.is_simd(), expect_simd);
+                let mut enc = BlockEncoder::new(lvl);
+                let wire = enc.encode_to_vec(sample, None).unwrap();
+                assert!(!wire.is_empty());
+            }
+            None => {
+                assert!(
+                    !expect_enabled,
+                    "from_numeric({n}) returned None when enabled"
+                );
+            }
+        }
     }
+    assert!(Level::from_numeric(-2).is_none());
+    assert!(Level::from_numeric(10).is_none());
 
-    let expected = [
-        (
-            Level::SuperFast,
-            cfg!(feature = "encode-classic"),
-            Some("encode-classic"),
-        ),
-        (Level::Uncompressed, true, None),
-        (
-            Level::Fastest,
-            cfg!(feature = "encode-classic"),
-            Some("encode-classic"),
-        ),
-        (
-            Level::Balanced,
-            cfg!(feature = "encode-classic"),
-            Some("encode-classic"),
-        ),
-        (
-            Level::Smallest,
-            cfg!(feature = "encode-classic"),
-            Some("encode-classic"),
-        ),
-        (
-            Level::SuperFastSimd,
-            cfg!(feature = "encode-simd"),
-            Some("encode-simd"),
-        ),
-        (
-            Level::FastestSimd,
-            cfg!(feature = "encode-simd"),
-            Some("encode-simd"),
-        ),
-        (
-            Level::BalancedSimd,
-            cfg!(feature = "encode-simd"),
-            Some("encode-simd"),
-        ),
-        (
-            Level::SmallestSimd,
-            cfg!(feature = "encode-simd"),
-            Some("encode-simd"),
-        ),
-        (
-            Level::Ultra,
-            cfg!(feature = "encode-ultra"),
-            Some("encode-ultra"),
-        ),
-        (
-            Level::UltraSimd,
-            cfg!(feature = "encode-ultra"),
-            Some("encode-ultra"),
-        ),
-    ];
-
-    let mut reuse = BlockEncoder::try_new(Level::Uncompressed).unwrap();
-    for (lvl, enabled, feat) in expected {
-        assert_eq!(lvl.is_enabled(), enabled, "is_enabled mismatch for {lvl:?}");
-        assert_eq!(
-            lvl.required_feature(),
-            feat,
-            "required_feature mismatch for {lvl:?}"
-        );
-        match BlockEncoder::try_new(lvl) {
-            Ok(enc) => {
-                assert!(enabled, "try_new succeeded for disabled {lvl:?}");
-                assert_eq!(enc.level(), lvl);
-                reuse.try_set_level(lvl).unwrap();
-                assert_eq!(reuse.level(), lvl);
-            }
-            Err(e) => {
-                assert!(!enabled, "try_new failed for enabled {lvl:?}: {e}");
-                assert!(matches!(e.error(), Error::UnsupportedFeature(_)));
-                let err2 = reuse.try_set_level(lvl).unwrap_err();
-                assert!(matches!(err2.error(), Error::UnsupportedFeature(_)));
-            }
-        }
-        #[cfg(feature = "stream")]
-        {
-            let cfg = mlz::StreamConfig::new().with_level(lvl);
-            match mlz::StreamEncoder::try_new(cfg) {
-                Ok(_) => assert!(enabled, "StreamEncoder::try_new ok for disabled {lvl:?}"),
-                Err(e) => {
-                    assert!(!enabled, "StreamEncoder::try_new failed for {lvl:?}: {e}");
-                    assert!(matches!(e.error(), Error::UnsupportedFeature(_)));
-                }
-            }
-        }
+    #[cfg(feature = "stream")]
+    {
+        let ok_cfg = mlz::StreamConfig::new();
+        assert!(mlz::StreamEncoder::try_new(ok_cfg).is_ok());
+        let bad_cfg = mlz::StreamConfig::new().with_block_size(123);
+        assert!(matches!(
+            mlz::StreamEncoder::try_new(bad_cfg).unwrap_err().error(),
+            mlz::Error::InvalidConfig(_)
+        ));
     }
 }
 

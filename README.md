@@ -26,10 +26,10 @@ let restored = mlz::decompress_block(&compressed, 64 * 1024)?;
 assert_eq!(restored, data);
 ```
 
-For repeated calls with zero steady-state allocations, reuse `BlockEncoder` and `BlockDecoder` (or `SimdBlockDecoder` / `ClassicDecoder`). Use `BlockEncoder::try_new(level)` (or `const { assert!(Level::Ultra.is_enabled()); }`) to verify that the Cargo feature required by `level` is enabled up front:
+For repeated calls with zero steady-state allocations, reuse `BlockEncoder` and `BlockDecoder` (or `SimdBlockDecoder` / `ClassicDecoder`). `Level` variants are compile-time gated on their `encode-*` feature (`#[non_exhaustive]`, additive under feature unification), so missing encoder features fail at compile time:
 
 ```rust
-let mut enc = mlz::BlockEncoder::try_new(mlz::Level::FastestSimd)?;
+let mut enc = mlz::BlockEncoder::new(mlz::Level::FastestSimd);
 let mut dec = mlz::BlockDecoder::new().with_limits(mlz::Limits::strict());
 
 let wire = enc.encode_to_vec(data, None)?;

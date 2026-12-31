@@ -6,16 +6,16 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: mlz.txt 456 lines (supported surface) | mlz.features.txt 110 added (features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-rans,ext-rans-decode,ext-rans-encode,ext-transforms,simd,std,stream) | mlz.internal.txt 32 lines (32 hidden + 0 excluded-feature)
+# files: mlz.txt 450 lines (supported surface) | mlz.features.txt 110 added (features: alloc,avx512,decode,decode-classic,decode-pivco,decode-simd,encode,encode-classic,encode-pivco,encode-simd,encode-ultra,ext-rans,ext-rans-decode,ext-rans-encode,ext-transforms,simd,std,stream) | mlz.internal.txt 32 lines (32 hidden + 0 excluded-feature)
 # arch-unique surface: (none — portable on every target)
 
 ## summary
 #
 #   pub modules                                 5
 #   pub types (struct/enum/trait/alias)        53
-#   pub consts/statics                        222
+#   pub consts/statics                        218
 #   free functions                             15
-#   inherent methods                          144
+#   inherent methods                          140
 #   struct fields                              24
 #   enum variants                              60
 #   re-exports                                  6
@@ -24,13 +24,13 @@
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          360
+#   (root)                          352
 #   block                            43
 #   error                            45
 #   pivco                            39
 #   stream                           42
 
-## items (411 lines)
+## items (405 lines)
 
 pub mod mlz
 pub use At
@@ -52,10 +52,8 @@ pub block::Level::Ultra
 pub block::Level::UltraSimd
 pub block::Level::Uncompressed
 pub const fn Level::from_numeric(i32) -> core::option::Option<Self> [also: (root)]
-pub const fn Level::is_enabled(self) -> bool [also: (root)]
 pub const fn Level::is_simd(self) -> bool [also: (root)]
 pub const fn Level::numeric(self) -> i32 [also: (root)]
-pub const fn Level::required_feature(self) -> core::option::Option<&'static str> [also: (root)]
 pub fn block::BlockDecoder::decode_into(&mut self, &[u8], &mut [u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<error::DecodeOutcome>
 pub fn block::BlockDecoder::decode_reuse_vec(&mut self, &[u8], &mut alloc::vec::Vec<u8>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<()>
 pub fn block::BlockDecoder::decode_to_vec(&mut self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
@@ -74,8 +72,6 @@ pub const fn BlockEncoder::new(Level) -> Self [also: (root)]
 pub fn BlockEncoder::retained_bytes(&self) -> usize
 pub fn BlockEncoder::set_level(&mut self, Level)
 pub fn BlockEncoder::set_simd_options(&mut self, SimdOptions)
-pub fn BlockEncoder::try_new(Level) -> error::Result<Self>
-pub fn BlockEncoder::try_set_level(&mut self, Level) -> error::Result<()>
 pub const fn BlockEncoder::with_simd_options(self, SimdOptions) -> Self [also: (root)]
 pub fn block::ClassicDecoder::decode_into(&self, &[u8], &mut [u8], core::option::Option<&dyn enough::Stop>) -> error::CoreResult<error::DecodeOutcome>
 pub fn block::ClassicDecoder::decode_to_vec(&self, &[u8], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
@@ -365,8 +361,6 @@ pub fn BlockEncoder::encode_to_vec(&mut self, &[u8], core::option::Option<&dyn h
 pub fn BlockEncoder::retained_bytes(&self) -> usize
 pub fn BlockEncoder::set_level(&mut self, Level)
 pub fn BlockEncoder::set_simd_options(&mut self, SimdOptions)
-pub fn BlockEncoder::try_new(Level) -> error::Result<Self>
-pub fn BlockEncoder::try_set_level(&mut self, Level) -> error::Result<()>
 #[non_exhaustive] pub struct BlockHeader [also: error]
 pub struct ClassicDecoder [also: block]
 pub fn block::ClassicDecoder::decode_into(&self, &[u8], &mut [u8], core::option::Option<&dyn enough::Stop>) -> error::CoreResult<error::DecodeOutcome>
